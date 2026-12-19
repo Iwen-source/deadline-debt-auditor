@@ -56,7 +56,10 @@ test('真实 npm 包搬到含中文和空格的目录后，技能与 Python 报�
     assert.ok(![...files].some(file => /(^|\/)(\.git|\.dda|node_modules|tests|__pycache__)(\/|$)|\.pyc$/u.test(file)))
     const destination = join(scratch, '安装 后的包')
     mkdirSync(destination)
-    execFileSync('tar', ['-xzf', join(scratch, packed.filename), '-C', destination])
+    // Windows 系统 tar 的 ANSI 参数处理会损坏中文路径；通过工作目录和 stdin 传入。
+    execFileSync('tar', ['-xzf', '-'], {
+      cwd: destination, input: readFileSync(join(scratch, packed.filename)),
+    })
     const installed = join(destination, 'package')
     const module = await import(pathToFileURL(join(installed, 'dsh/index.js')).href)
     const skill = module.loadSkill()
