@@ -1,0 +1,11 @@
+{
+  "name": "iwen-deadline-skills",
+  "owner": {"name": "Iwen-source"},
+  "plugins": [{
+    "name": "deadline-debt-auditor",
+    "source": "./",
+    "description": "Spring Cloud 与 axios 超时和重试审查，需要 Python 3.10+ 及随包依赖。",
+    "version": "1.2.0",
+    "category": "developer-tools"
+  }]
+}

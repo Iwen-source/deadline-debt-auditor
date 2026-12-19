@@ -9,6 +9,8 @@ description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运�
 
 ## 工作流
 
+先定位本 Skill 的安装根目录（包含本文件、`scripts/`、`references/` 和 `requirements.txt`），下文 `<skill_dir>` 均指这个目录，不是被审查项目。DSH 插件会提供绝对安装路径；其他宿主按技能文件位置确定。扫描前确认使用 Python 3.10+，并已在宿主授权的环境安装 `requirements.txt`；插件被发现不等于 Python 依赖已准备好。
+
 先查看构建模块、实际 HTTP 入口和客户端类型，确定环境与部署依据。需要完整依赖时安装本 Skill 的 `requirements.txt`，使用宿主已授权的虚拟环境与缓存位置。不要执行被审查项目的 JS、构建脚本或任意表达式来推断配置。
 
 1. 运行扫描，明确业务仓库、环境与入口：

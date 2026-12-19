@@ -228,6 +228,36 @@ frontend_targets:
 
 ## 作为 Agent Skill 使用
 
+### DSH 插件安装
+
+使用 DeepSeek Harness 的 GitHub 插件安装入口：
+
+```bash
+dsh plugin add github:Iwen-source/deadline-debt-auditor
+```
+
+插件包包含完整 Skill、Python 引擎、参考文档和依赖清单；DSH 适配器通过 `skills.register` 注册技能，并传入实际安装路径。安装时只加载适配器，不会自动扫描业务项目或在全局 Python 中安装依赖。
+
+**运行分析需要 Python 3.10+ 和 `requirements.txt` 中的依赖。** 安装后可在 DSH 中发送：
+
+```text
+使用 deadline-debt-auditor 审查我的项目 <项目绝对路径>。
+先按 Skill 提供的安装路径核验 Python 3.10+ 与 requirements.txt，
+使用已授权的虚拟环境准备依赖，再扫描 prod 环境并解释结果和未知项。
+```
+
+手动准备依赖时，在自己选择的目录创建虚拟环境，再以该环境的 Python 运行：
+
+```bash
+python -m pip install -r "<Skill安装目录>/requirements.txt"
+python "<Skill安装目录>/scripts/dda.py" --version
+python "<Skill安装目录>/scripts/dda.py" scan "<项目目录>" --profile prod --out "<报告目录>"
+```
+
+这里的 `python` 应指向已准备好的虚拟环境。注册技能成功只能证明 DSH 找到了说明文件；不能代替依赖检查或一次实际扫描。DSH 市场采用独立仓库审核收录，提交申请和正式上架是两个状态；GitHub 安装入口不依赖市场审核完成。
+
+### 其他宿主
+
 将整个目录放入宿主支持的 Skill 发现目录，保留 `SKILL.md`、`scripts/`、`references/` 和 `requirements.txt` 的相对位置，并让宿主使用已安装依赖的 Python。
 
 例如实际 `CODEX_HOME` 为 `D:/Codex/.codex` 时，可放在 `D:/Codex/.codex/skills/deadline-debt-auditor/`。各宿主的发现目录和刷新机制以其配置为准。
@@ -279,3 +309,20 @@ GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 �
 - [规则及配置示例](references/rules.md)
 - [框架默认值来源](references/defaults.md)
 - [验证矩阵与复跑方法](references/validation.md)
+
+## 插件维护
+
+```bash
+# 依赖准备完成后验证：真实 npm 打包、搬移路径、DSH 注册与包内 CLI 报告
+npm test --cache .cache/npm
+# 生成可分发的完整插件包
+npm pack --ignore-scripts --cache .cache/npm
+```
+
+包中不包含测试靶场、业务仓库、扫描报告和本地依赖缓存。`.claude-plugin/marketplace.json` 供 Claude Code 使用，DSH 使用的是 `package.json` 的 `dsh.bundle` 与 `cordis.patch.yml`。
+
+发布前从干净 checkout 打包，并解包核对文件内容后再安装测试。本机 Windows 上曾复现：工作目录经 pnpm `file:` 安装形成硬链接后，旧版 npm/tar 因文件标识精度丢失，把不同文件误打成硬链接。将源码按字节复制到干净目录再打包，并核对包内及安装后的引擎文件哈希，已避开此次问题；不能只凭安装命令退出码判断包完整。
+
+## 许可证
+
+[MIT](LICENSE)。

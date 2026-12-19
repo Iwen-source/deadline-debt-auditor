@@ -1,0 +1,4 @@
+# DSH 安装器自动挂载此适配器，由它注册随包提供的 Skill。
+- insert:
+    - id: deadline-debt-auditor
+      name: deadline-debt-auditor

@@ -1,0 +1,43 @@
+{
+  "name": "deadline-debt-auditor",
+  "version": "1.2.0",
+  "description": "审查 Spring Cloud 与 axios 项目的超时、重试和等待预算，输出带源码证据的报告与 Git 差异。",
+  "type": "module",
+  "main": "dsh/index.js",
+  "exports": {
+    ".": "./dsh/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dsh/",
+    "SKILL.md",
+    "scripts/",
+    "references/",
+    "requirements.txt",
+    "cordis.patch.yml",
+    "plugin.json",
+    ".claude-plugin/",
+    "README.md",
+    "LICENSE",
+    "!**/__pycache__/**",
+    "!**/*.pyc"
+  ],
+  "scripts": {
+    "test": "node --test tests/plugin/*.test.mjs"
+  },
+  "keywords": ["dsh-plugin", "deepseek-harness", "agent-skill", "skills", "spring-cloud", "axios", "timeout", "retry", "static-analysis"],
+  "author": "Iwen-source",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Iwen-source/deadline-debt-auditor.git"
+  },
+  "homepage": "https://github.com/Iwen-source/deadline-debt-auditor#readme",
+  "bugs": {"url": "https://github.com/Iwen-source/deadline-debt-auditor/issues"},
+  "engines": {"node": ">=20"},
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {"patch": "./cordis.patch.yml"}
+  }
+}
