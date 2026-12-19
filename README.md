@@ -22,6 +22,91 @@ Deadline Debt Auditor 把这些分散配置放在一起检查：
 | 为什么客户端超时后后端还在跑？ | 在同步调用等模型假设下估算剩余工作时间 |
 | 修改超时以后有没有引入风险？ | 相对 Git 基线的新增问题与链路指标变化 |
 
+## 系统架构与分析流水线
+
+### 1. Skill 与静态分析引擎分层架构
+
+```mermaid
+flowchart TB
+    classDef entry fill:#1E3A8A,stroke:#60A5FA,color:#FFFFFF,stroke-width:1.5px
+    classDef ingest fill:#0F766E,stroke:#5EEAD4,color:#FFFFFF,stroke-width:1.5px
+    classDef ext fill:#3730A3,stroke:#818CF8,color:#FFFFFF,stroke-width:1.5px
+    classDef core fill:#7C2D12,stroke:#FDBA74,color:#FFFFFF,stroke-width:1.5px
+    classDef out fill:#14532D,stroke:#4ADE80,color:#FFFFFF,stroke-width:1.5px
+
+    subgraph Entry["入口与协同层"]
+        SK["SKILL.md<br/>Agent 审查流程编排"]:::entry
+        CLI["scripts/dda.py &amp; dda/cli.py<br/>scan / diff / --slo / --extra-config"]:::entry
+    end
+
+    subgraph Ingest["发现与配置解析层"]
+        DISC["discover.py &amp; loaders.py<br/>服务发现 / Profile 合并 / 外部快照"]:::ingest
+        PARSE["props.py / javasrc.py / defaults.py<br/>YAML/Properties 解析 · Java 源码扫描 · 框架默认值"]:::ingest
+    end
+
+    subgraph Extractors["7 类框架配置提取器 (scripts/dda/extractors/)"]
+        E1["frontend_axios.py<br/>axios / axios-retry"]:::ext
+        E2["gateway.py<br/>Spring Cloud Gateway"]:::ext
+        E3["feign.py &amp; loadbalancer.py<br/>OpenFeign / LoadBalancer"]:::ext
+        E4["resilience4j.py<br/>Retry / TimeLimiter"]:::ext
+        E5["resources.py &amp; blindspots.py<br/>线程/连接池 · 盲区标记"]:::ext
+    end
+
+    subgraph Engine["图构建、区间预算模型与规则求解"]
+        GR["graph.py &amp; chains.py<br/>服务依赖图与候选调用链枚举"]:::core
+        CALC["interval.py &amp; calculator.py<br/>区间耗时上下界 · 退避与重试乘积"]:::core
+        RULE["rules.py &amp; solver.py &amp; diff.py<br/>风险判定 · SLO 预算求解 · Git 基线对比"]:::core
+    end
+
+    subgraph Output["证据锚定交付层"]
+        REP["report.py<br/>report.md (逐跳推导) + report.json (结构化证据)"]:::out
+    end
+
+    SK -.指导调用.-> CLI
+    CLI --> DISC --> PARSE
+    PARSE --> E1 & E2 & E3 & E4 & E5
+    E1 & E2 & E3 & E4 & E5 --> GR --> CALC --> RULE --> REP
+```
+
+### 2. 跨层超时预算与重试放大模型示意
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Web as 前端 (axios / axios-retry)
+    participant GW as 网关 (Spring Cloud Gateway)
+    participant Ord as order-service (OpenFeign + Resilience4j)
+    participant Prod as product-service (下游服务)
+
+    Web->>GW: HTTP Request (前端预算 T_web)
+    GW->>Ord: 路由转发 (网关单次超时 T_gw)
+    loop 多层重试放大 (Retry_gw × Retry_feign × Retry_r4j)
+        Ord->>Prod: Feign RPC (单次超时 T_feign + 退避 backoff)
+        Note over GW,Prod: 若下游模型工作时间 > T_gw：上游已放弃，下游仍占线程继续执行
+    end
+    Note over Web,Prod: 写操作 (POST/PATCH) 叠加重试 → 触发重复执行风险告警
+```
+
+### 核心目录结构
+
+```text
+deadline-debt-auditor/
+├── SKILL.md                         # Agent Skill 规范与审查工作流指令
+├── references/                      # 规则说明 (rules.md)、公式口径 (formulas.md)、框架默认值 (defaults.md)
+├── scripts/
+│   ├── dda.py                       # CLI 入口脚本
+│   └── dda/
+│       ├── pipeline.py              # 端到端扫描管线编排
+│       ├── discover.py / loaders.py # 多模块服务发现与外部配置快照加载
+│       ├── props.py / javasrc.py    # 配置解析与 Java 注解/调用提取
+│       ├── extractors/              # 7 类提取器 (frontend_axios / gateway / feign / loadbalancer / resilience4j / resources / blindspots)
+│       ├── graph.py / chains.py     # 服务依赖图与候选链路推导
+│       ├── interval.py / calculator.py # 区间耗时与重试放大计算模型
+│       ├── rules.py / solver.py / diff.py # 风险规则、SLO 预算求解与基线差异
+│       └── report.py                # Markdown / JSON 源码证据报告生成
+└── tests/                           # unit / rules / e2e (fx-basic, fx-healthy) / integration (axios + Spring Boot)
+```
+
 ## 三分钟运行示例
 
 需要 Python 3.10+。建议安装 PyYAML；缺少它时会降级为功能有限的 YAML 解析器。
