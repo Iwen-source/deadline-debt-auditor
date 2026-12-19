@@ -2,10 +2,16 @@ package com.demo.order;
 
 import io.github.resilience4j.retry.annotation.Retry;
 import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.cloud.openfeign.EnableFeignClients;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.stereotype.Service;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestHeader;
+
+@Configuration
+@EnableFeignClients(clients = ProductClient.class)
+class ClientConfiguration {}
 
 @FeignClient(name = "product-service")
 interface ProductClient {

@@ -1,9 +1,11 @@
 """判定规则集（见设计方案 v2 第 9 节）：12 条 MVP 规则、按边去重与 .dda.yml 抑制。"""
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable
 
 from .calculator import active_retries
+from .analysis import ALL_DIMENSIONS, chain_analysis_gaps, edge_analysis_gaps
 from .graph import ScanContext
 from .interval import INF, compare_exceeds
 from .model import (
@@ -517,6 +519,45 @@ def evaluate_rules(ctx: ScanContext, chains: list[Chain], metrics_map: dict[str,
             Finding(rule=rname, severity="INFO", certainty="DEFINITE", edge_ids=[], message=msg, evidence=evs, suggestion="")
         )
 
+    # 配置事实可独立成立；链路数值和重试风险必须携带其关联、作用域前提。
+    dependent_rules = {"BUDGET_OVERFLOW", "RETRY_AMPLIFICATION", "MULTI_LAYER_RETRY",
+                       "NON_IDEMPOTENT_RETRY", "NO_BACKOFF_JITTER", "CALL_CYCLE",
+                       "FRONTEND_BYPASS_GATEWAY"}
+    chain_index = {chain.id: chain for chain in chains}
+    dependencies = {
+        "RETRY_AMPLIFICATION": frozenset({"retry"}),
+        "MULTI_LAYER_RETRY": frozenset({"retry"}),
+        "NON_IDEMPOTENT_RETRY": frozenset({"retry"}),
+        "NO_BACKOFF_JITTER": frozenset({"retry", "backoff"}),
+        "CALL_CYCLE": frozenset(),
+        "FRONTEND_BYPASS_GATEWAY": frozenset(),
+    }
+    for finding in raw_findings:
+        if finding.rule not in dependent_rules:
+            continue
+        dimensions = dependencies.get(finding.rule, ALL_DIMENSIONS)
+        gaps = [gap for edge_id in finding.edge_ids if edge_id in ctx.graph.edges
+                for gap in edge_analysis_gaps(ctx.graph.edges[edge_id], dimensions=dimensions)]
+        for chain_id in finding.chain_ids:
+            if chain_id in chain_index:
+                dependency = chain_index[chain_id]
+                if finding.rule == "BUDGET_OVERFLOW" and finding.edge_ids[0] in dependency.edges:
+                    start = dependency.edges.index(finding.edge_ids[0])
+                    # 下游预算事实不依赖更早的上游关联；只沿本次计算用到的后缀传播未知。
+                    dependency = replace(dependency, nodes=dependency.nodes[start:],
+                                         edges=dependency.edges[start:],
+                                         analysis_gaps=dependency.analysis_gaps if start == 0 else [])
+                gaps.extend(chain_analysis_gaps(ctx, dependency, dimensions=dimensions))
+        if gaps:
+            finding.assumptions = list(dict.fromkeys([*finding.assumptions, *gaps]))
+            finding.certainty = "POSSIBLE"
+            if finding.severity == "HIGH":
+                finding.severity = "MED"
+            finding.gate_eligible = False
+            finding.message = "待核实的候选风险：" + finding.message
+        elif finding.certainty != "DEFINITE":
+            finding.gate_eligible = False
+
     # 为只有 edge_ids 没有 chain_ids 的 finding 关联受影响链
     edge_to_chains: dict[str, list[str]] = {}
     res_to_chains: dict[str, list[str]] = {}
@@ -542,14 +583,25 @@ def evaluate_rules(ctx: ScanContext, chains: list[Chain], metrics_map: dict[str,
         if dedup_key in dedup:
             existing = dedup[dedup_key]
             existing.chain_ids = sorted(set(existing.chain_ids) | set(f.chain_ids))
+            existing.assumptions = list(dict.fromkeys([*existing.assumptions, *f.assumptions]))
+            existing.gate_eligible = existing.gate_eligible or f.gate_eligible
             if SEVERITY_ORDER[f.severity] > SEVERITY_ORDER[existing.severity]:
                 existing.severity = f.severity
                 existing.certainty = f.certainty
                 existing.message = f.message
+            if existing.gate_eligible:
+                existing.certainty = "DEFINITE"
+            else:
+                existing.certainty = "POSSIBLE"
+                if existing.severity == "HIGH":
+                    existing.severity = "MED"
         else:
             dedup[dedup_key] = f
 
     findings = list(dedup.values())
+    for finding in findings:
+        if finding.certainty != "DEFINITE":
+            finding.gate_eligible = False
     _apply_suppressions(ctx, findings)
     findings.sort(key=lambda f: (-SEVERITY_ORDER[f.severity], f.rule, f.edge_ids, f.message))
     return findings

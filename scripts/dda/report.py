@@ -5,6 +5,7 @@ import datetime as dt
 import json
 
 from . import __version__
+from .analysis import chain_analysis_gaps, edge_analysis_gaps
 from .graph import ScanContext
 from .model import (
     SEVERITY_ORDER,
@@ -30,7 +31,7 @@ def scan_status(ctx: ScanContext, chains: list[Chain], truncated: int = 0) -> st
     """只描述静态扫描有效性，不承诺模型覆盖了真实业务。"""
     if not chains or (not ctx.graph.edges and not any(n.kind == "RES" for n in ctx.graph.nodes.values())):
         return "unsupported"
-    if ctx.degraded or ctx.unresolved or truncated or any(c.truncated_cycle or c.truncated_depth for c in chains):
+    if ctx.degraded or ctx.unresolved or truncated or any(chain_analysis_gaps(ctx, c) for c in chains):
         return "partial"
     return "complete"
 
@@ -40,7 +41,7 @@ def compute_exit_code(findings: list[Finding], fail_on: str = "high", scan_statu
     fo = fail_on.lower()
     if fo != "none":
         target = SEVERITY_ORDER[fo.upper()]
-        if any(SEVERITY_ORDER[f.severity] >= target for f in active):
+        if any(f.gate_eligible and SEVERITY_ORDER[f.severity] >= target for f in active):
             return 2
     if any(SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER["MED"] for f in active):
         return 1
@@ -68,6 +69,9 @@ def compute_coverage(ctx: ScanContext) -> dict:
         "parse_errors": sum(u.kind == "PARSE_ERROR" for u in ctx.unresolved),
         "framework_defaults": sum(e.file == "defaults.json" for e in ctx.evidence.values()),
         "unverified_defaults": sum(e.file == "defaults.json" and "未核实" in e.note for e in ctx.evidence.values()),
+        "unknown_bindings": sum(e.binding_status != "RESOLVED" for e in edges),
+        "unknown_retry_scopes": sum(e.retry_status != "KNOWN" for e in edges),
+        "frontend_requests": dict(ctx.frontend_stats),
     }
 
 
@@ -86,18 +90,24 @@ def build_json_report(
     cov = compute_coverage(ctx)
     cov["truncated_chains"] = truncated_chains
     data: dict = {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "tool_version": __version__,
+        "parser_version": ctx.cfg.get('_parser_version'),
         "repo": "." if deterministic else ctx.root.as_posix(),
         "profile": profile_label,
         "versions": ctx.versions.to_json(),
+        "module_versions": {name: value.to_json() for name, value in sorted(ctx.module_versions.items())},
         "degraded": ctx.degraded,
         "scan_status": scan_status(ctx, chains, truncated_chains),
         "analysis_scope": "service-level-candidates",
         "coverage": cov,
         "nodes": [ctx.graph.nodes[k].to_json() for k in sorted(ctx.graph.nodes)],
-        "edges": [ctx.graph.edges[k].to_json() for k in sorted(ctx.graph.edges)],
-        "chains": [c.to_json() for c in sorted(chains, key=lambda x: x.id)],
+        "edges": [dict(ctx.graph.edges[k].to_json(),
+                       effective_analysis_gaps=edge_analysis_gaps(ctx.graph.edges[k]))
+                  for k in sorted(ctx.graph.edges)],
+        "chains": [dict(c.to_json(), analysis_gaps=chain_analysis_gaps(ctx, c),
+                        gate_eligible=not chain_analysis_gaps(ctx, c))
+                   for c in sorted(chains, key=lambda x: x.id)],
         "metrics": [metrics_map[c.id].to_json() for c in sorted(chains, key=lambda x: x.id)],
         "findings": [f.to_json() for f in findings],
         "unresolved": [u.to_json() for u in ctx.unresolved],
@@ -160,9 +170,15 @@ def render_markdown(
         f"（显式超时 `{cov['edges_explicit_timeout']}/{cov['edges']}`）| 未解析值 `{cov['unknown_values']}` 项 | 盲区 `{cov['blindspots']}` 项"
     )
     if truncated_chains:
-        lines.append(f"- **路径截断**: 超过上限，已省略 `{truncated_chains}` 条次要路径")
+        lines.append(f"- **路径截断**: 达到枚举预算，至少省略 `{truncated_chains}` 个候选或待展开分支")
     lines.append(f"- **输入质量**: 解析错误 `{cov['parse_errors']}` 项 | 默认值来源 `{cov['framework_defaults']}` 项 "
                  f"（未核实 `{cov['unverified_defaults']}` 项）")
+    lines.append(f"- **关联质量**: 未确定目标 `{cov['unknown_bindings']}` 条 | 未确定重试作用域 `{cov['unknown_retry_scopes']}` 条")
+    if ctx.frontend_stats:
+        counts = " | ".join(f"{key} `{value}`" for key, value in sorted(ctx.frontend_stats.items()))
+        lines.append(f"- **前端请求盘点**: {counts}；这是静态发现数量，不是业务覆盖率。")
+    if ctx.module_versions:
+        lines.append("- 各 Maven 模块版本见 JSON 的 `module_versions`；不同子系统按自身父 POM 继承。")
     lines.append("")
 
     # 2. 结论摘要
@@ -175,6 +191,8 @@ def render_markdown(
         f"- **发现问题**: HIGH `{cnt['HIGH']}` | MED `{cnt['MED']}` | LOW `{cnt['LOW']}` | INFO `{cnt['INFO']}`"
         + (f"（另已抑制 `{len(sup_f)}` 项）" if sup_f else "")
     )
+    lines.append(f"- **具备阻断依据**: `{sum(f.gate_eligible for f in active_f)}` 项；"
+                 "其余结论保留为待核查线索，不以未知推断触发风险阻断。")
 
     def _rank_key(c: Chain):
         m = metrics_map[c.id]
@@ -215,6 +233,8 @@ def render_markdown(
                 notes.append("深度截断")
             if c.note:
                 notes.append(c.note)
+            if chain_analysis_gaps(ctx, c):
+                notes.append("证据不足，不生成精确预算")
             lines.append(
                 f"| `{c.id}` | `{c.method_class}` | {p_str} | {m.user_worst.fmt()} | "
                 f"{m.amplification.fmt('x')} | {m.max_zombie.fmt()} | {int(m.completeness * 100)}% | {'; '.join(notes)} |"
@@ -230,6 +250,8 @@ def render_markdown(
             p_str = " → ".join(ctx.graph.nodes[n].name for n in c.nodes)
             lines.append(f"### 链 `{c.id}` [{c.method_class}]：{p_str}")
             lines.append("")
+            for gap in chain_analysis_gaps(ctx, c):
+                lines.append(f"- **待核查**：{gap}")
             if m.edges:
                 lines.append("| 跳 (Caller → Callee) | 单次上限 cap | 尝试 N | 退避 B | 调用方观察 Obs | 被调方工作 W | 僵尸时长 Z | 并发重复 C | 证据 |")
                 lines.append("|---|---|---|---|---|---|---|---|---|")
@@ -244,6 +266,14 @@ def render_markdown(
                         f"{em.zombie.fmt()} | {em.concurrent_dup.fmt('')} | {evs} |"
                     )
                 lines.append("")
+                for em in m.edges:
+                    edge = ctx.graph.edges[em.edge_id]
+                    if edge.request_scope:
+                        paths = ", ".join(endpoint.label for endpoint in edge.endpoints)
+                        lines.append(f"- 请求 `{edge.request_scope}`：`{paths}`；目标关联 `{edge.binding_status}`。")
+                    for policy in edge.retries:
+                        if policy.conditions:
+                            lines.append(f"- 重试条件（`{edge.client_name}`）：{'；'.join(policy.conditions)}。")
             lines.append("```text")
             for tline in m.formula_trace:
                 lines.append(tline)
@@ -260,6 +290,10 @@ def render_markdown(
             cert_tag = " [可能]" if f.certainty == "POSSIBLE" else ""
             ev_locs = ", ".join(dict.fromkeys(e.loc for e in f.evidence if e.file)) or "无文件位置"
             lines.append(f"- **[{f.severity}] `{f.rule}`{cert_tag}**：{f.message}")
+            if not f.gate_eligible:
+                lines.append("  - 判定边界：证据不足，此项不触发风险阻断。")
+            for assumption in f.assumptions:
+                lines.append(f"  - 待核查：{assumption}")
             lines.append(f"  - 证据：`{ev_locs}`" + (f" | 关联链：{', '.join(f'`{c}`' for c in f.chain_ids[:6])}" if f.chain_ids else ""))
             if f.suggestion:
                 lines.append(f"  - 建议：{f.suggestion}")
@@ -276,12 +310,15 @@ def render_markdown(
         lines.append("")
         for sr in solver_results:
             advice_status = "候选预算：通过当前模型回代，运行时可用性待验证" if sr.feasible else "**当前建议未通过模型约束或下限校验**"
+            if sr.status == "INSUFFICIENT_EVIDENCE":
+                advice_status = "**证据不足：不生成精确预算或可复制配置**"
             if not sr.feasible and sr.min_feasible_slo_ms is not None:
                 advice_status += f"（当前策略和已知资源约束下，最小 SLO 估计 `{sr.min_feasible_slo_ms} ms`）"
             lines.append(f"### 链 `{sr.chain_id}` [{sr.method_class}]（目标 SLO = `{sr.slo_ms} ms`）：{advice_status}")
             lines.append("")
-            lines.append("| 边 | 当前 (cap / N / B) | 建议 (cap / N / B) | 约束不等式 | 下限校验 | 配置建议 |")
-            lines.append("|---|---|---|---|---|---|")
+            if sr.edges:
+                lines.append("| 边 | 当前 (cap / N / B) | 建议 (cap / N / B) | 约束不等式 | 下限校验 | 配置建议 |")
+                lines.append("|---|---|---|---|---|---|")
             for ad in sr.edges:
                 lines.append(
                     f"| {ad.caller} → {ad.callee} | {ad.current_cap_ms} / {ad.current_attempts} / {ad.current_backoff_ms} | "
@@ -290,6 +327,8 @@ def render_markdown(
                 )
             for rn in sr.resource_notes:
                 lines.append(f"- 资源约束：{rn}")
+            for gap in sr.analysis_gaps:
+                lines.append(f"- 待补证据：{gap}")
             lines.append("")
 
     # 7. 未解析项与盲区

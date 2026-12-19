@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
 from copy import deepcopy
 
 from .. import defaults
@@ -22,15 +21,7 @@ def extract_resilience4j(ctx: ScanContext) -> None:
         retry_map = _build_retry_policies(ctx, svc)
         tl_map = _build_timelimiters(ctx, svc)
         clients = [e for e in ctx.graph.out_edges(svc.node_id) if e.kind == "FEIGN"]
-        names = Counter(e.client_name for e in clients)
-        feign_edges = {
-            e.client_name: e
-            for e in clients if names[e.client_name] == 1
-        }
-        for name, count in names.items():
-            if count > 1:
-                ctx.unresolved.append(Unresolved("BLINDSPOT", f"{svc.name} 存在多个同名 FeignClient {name}，包名与字段类型无法唯一关联，保留原始边",
-                                                 [ev for e in clients if e.client_name == name for ev in e.evidence]))
+        feign_edges = {e.request_scope or e.client_name: e for e in clients}
 
         covered: dict[str, set[str]] = {}
         for jf in svc.java(ctx.root):
@@ -38,7 +29,7 @@ def extract_resilience4j(ctx: ScanContext) -> None:
             for t in jf.types():
                 if t.type_kind != "class":
                     continue
-                fields = _field_types(t)  # fieldName -> simpleTypeName
+                fields = ctx.java_index.receiver_fields(jf, t, ctx.java_index.visible_types(svc.module))
                 methods_by_name = {m.name: m for m in t.members if m.kind == "method"}
                 cls_retry = ann(t, "Retry")
                 cls_tl = ann(t, "TimeLimiter")
@@ -60,7 +51,7 @@ def extract_resilience4j(ctx: ScanContext) -> None:
                             ev = ctx.ev(Evidence(jf.rel, m.line, f"{t.name}.{m.name}", helper.name))
                             ctx.unresolved.append(Unresolved("BLINDSPOT", f"{t.name}#{m.name} 自调用带切面注解的方法 {helper.name}，代理与嵌套作用域需运行时核对", [ev]))
 
-                    called_clients = _find_called_feign_clients(jf, m, fields, feign_edges, methods_by_name)
+                    called_clients = _find_called_feign_clients(jf, m, fields, feign_edges, methods_by_name, ctx.java_index, t)
                     # 每个入口方法是独立候选作用域；只有同一作用域上的策略才可能嵌套。
                     scoped = {}
                     for base_edge, labels in called_clients.values():
@@ -288,42 +279,33 @@ def _resolve_ann_name(args: dict[str, str], consts: dict[str, str]) -> str | Non
     return consts.get(key)
 
 
-def _field_types(t: Member) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for m in t.members:
-        if m.kind == "field" and m.return_type:
-            out[m.name] = m.return_type.split(".")[-1]
-    return out
-
-
 def _find_called_feign_clients(
     jf: JavaFile,
     m: Member,
-    fields: dict[str, str],
+    fields: dict,
     feign_edges: dict[str, Edge],
     methods_by_name: dict[str, Member],
+    index,
+    owner: Member,
 ) -> dict[str, tuple[Edge, list[str]]]:
-    """扫描方法体（含一层本类辅助方法调用），找出调用了哪些 Feign 字段及其方法。"""
-    bodies = [jf.body_text(m, "ns")]
-    for hm in re.finditer(r"(?<![.\w])([A-Za-z_]\w*)\s*\(", bodies[0]):
-        hname = hm.group(1)
-        if hname in methods_by_name and hname != m.name:
-            bodies.append(jf.body_text(methods_by_name[hname], "ns"))
-    combined = "\n".join(bodies)
-
-    hit: dict[str, tuple[Edge, list[str]]] = {}
-    for fname, ftype in fields.items():
-        edge = feign_edges.get(ftype)
-        if not edge:
-            continue
-        calls = [cm.group(1) for cm in re.finditer(rf"\b{re.escape(fname)}\s*\.\s*([A-Za-z_]\w*)\s*\(", combined)]
-        if calls:
-            # 关联具体被调用接口方法的 Endpoint label
-            ep_labels: list[str] = []
+    """用同一类型索引绑定调用，保留一层本类辅助方法的已有覆盖。"""
+    methods = [m]
+    for call in re.finditer(r"(?<![.\w])([A-Za-z_]\w*)\s*\(", jf.body_text(m, "ns")):
+        helper = methods_by_name.get(call.group(1))
+        if helper and helper is not m and helper not in methods:
+            methods.append(helper)
+    hit = {}
+    for method in methods:
+        for fqcn, name, field_ev, call_ev in index.method_calls(jf, owner, method, fields):
+            edge = feign_edges.get(fqcn)
+            if edge is None:
+                continue
+            if edge.id not in hit:
+                hit[edge.id] = (edge, [])
+            labels = hit[edge.id][1]
             for ep in edge.endpoints:
-                if ep.evidence and any(ep.evidence.key.endswith(f".{c}") for c in calls):
-                    ep_labels.append(ep.label)
-            hit[edge.id] = (edge, ep_labels)
+                if ep.evidence and ep.evidence.key.endswith(f".{name}") and ep.label not in labels:
+                    labels.append(ep.label)
     return hit
 
 

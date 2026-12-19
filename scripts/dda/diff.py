@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .model import SEVERITY_ORDER, Finding
+from .analysis import chain_analysis_gaps
 from .pipeline import ScanResult, run_scan, discover_all_profiles
 from .report import scan_status
 
@@ -144,16 +145,28 @@ def _compare_results(
                        res.ctx.graph.edges[e].id) for e in ch.edges))
 
     base_m = {sig(base, c.id): base.metrics_map[c.id] for c in base.chains}
+    base_chains = {sig(base, c.id): c for c in base.chains}
     head_m = {sig(head, c.id): (c, head.metrics_map[c.id]) for c in head.chains}
 
     deltas: list[dict] = []
     slo_breached = False
+    possible_slo_breaches: list[dict] = []
+    analysis_regressions: list[dict] = []
     for s_key, (hc, hm) in sorted(head_m.items()):
         bm = base_m.get(s_key)
         path_s = " -> ".join(s_key[0])
+        head_gaps = chain_analysis_gaps(head.ctx, hc)
+        base_gaps = chain_analysis_gaps(base.ctx, base_chains[s_key]) if s_key in base_chains else []
+        if set(head_gaps) - set(base_gaps):
+            analysis_regressions.append({"chain_id": hc.id, "path": path_s, "analysis_gaps": head_gaps})
         if slo_ms is not None and (hm.user_worst.has_inf or hm.user_worst.hi > slo_ms):
             if bm is None or (not bm.user_worst.has_inf and bm.user_worst.hi <= slo_ms) or hm.user_worst.hi > bm.user_worst.hi:
-                slo_breached = True
+                if not head_gaps and not base_gaps and hm.user_worst.lo > slo_ms:
+                    slo_breached = True
+                else:
+                    possible_slo_breaches.append({"chain_id": hc.id, "path": path_s,
+                                                  "user_worst": hm.user_worst.to_json(),
+                                                  "analysis_gaps": head_gaps})
         if bm is None:
             deltas.append({
                 "path": path_s, "method_class": s_key[1], "status": "NEW_CHAIN",
@@ -179,12 +192,14 @@ def _compare_results(
     exit_code = 0
     if slo_breached:
         exit_code = 2
-    elif fo != "none" and any(SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER[fo.upper()] for f in gated):
+    elif fo != "none" and any(f.gate_eligible and SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER[fo.upper()] for f in gated):
         exit_code = 2
     elif any(SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER["MED"] for f in gated):
         exit_code = 1
 
     if base_status != "complete" or head_status != "complete":
+        exit_code = max(1, exit_code)
+    if possible_slo_breaches or analysis_regressions:
         exit_code = max(1, exit_code)
 
     data = {
@@ -201,6 +216,8 @@ def _compare_results(
         "resolved_findings": [f.to_json() for f in resolved_f],
         "chain_deltas": deltas,
         "slo_breached": slo_breached,
+        "possible_slo_breaches": possible_slo_breaches,
+        "analysis_regressions": analysis_regressions,
         "exit_code": exit_code,
     }
 
@@ -209,9 +226,13 @@ def _compare_results(
         "",
         f"- **扫描状态**: 基线 `{base_status}` → 当前 `{head_status}`；不完整扫描不确认问题已消除。",
         "- SLO 门禁仅阻断新增或恶化的超限；既有未恶化超限仍需在全量扫描中核查。",
+        "- 目标关联、请求作用域或重试预算未知时只报告分析缺口，不将未知上界直接判为确定的 SLO 超限。",
         f"- **退出码**: `{exit_code}` | 新增问题: `{len(new_f)}` | 恶化问题: `{len(worsened_f)}` | 已修复问题: `{len(resolved_f)}` | 指标变化链: `{len(deltas)}`",
         "",
     ]
+    if analysis_regressions or possible_slo_breaches:
+        lines.append(f"- 分析能力退化：`{len(analysis_regressions)}` 条链；待核实的 SLO 超限：`{len(possible_slo_breaches)}` 条链。")
+        lines.append("")
     if deltas:
         lines.append("## 1. 链路指标变化")
         lines.append("")

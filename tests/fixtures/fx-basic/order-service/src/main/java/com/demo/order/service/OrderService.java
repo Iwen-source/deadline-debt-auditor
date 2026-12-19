@@ -3,6 +3,12 @@ package com.demo.order.service;
 import com.demo.order.client.ProductClient;
 import io.github.resilience4j.retry.annotation.Retry;
 import org.springframework.stereotype.Service;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.cloud.openfeign.EnableFeignClients;
+
+@Configuration
+@EnableFeignClients(clients = ProductClient.class)
+class ClientConfiguration {}
 
 @Service
 public class OrderService {

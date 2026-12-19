@@ -1,26 +1,37 @@
 # Deadline Debt Auditor
 
-**把分散在前端、网关和微服务中的超时与重试配置，整理成一份有源码证据的预算审查报告。**
+**给 Spring Cloud 和 axios 项目检查超时、重试及等待预算的 Agent Skill。**
 
-面向 Spring Cloud 与 axios 项目，帮助开发者检查：上游是否过早超时、多层重试是否放大请求、写操作重试是否存在重复执行风险。输入本地项目，输出 Markdown、JSON、配置位置、计算过程与修改前后差异。
+把项目交给它，可以得到：哪个请求用了什么超时、哪些地方会重试、配置来自哪里，以及需要一起检查的上下游预算。输出 Markdown 和 JSON，支持相对 Git 基线比较修改。
 
-项目包含 **Agent Skill + Python 静态分析引擎**：Skill 指导 AI 完成审查流程，Python 脚本负责配置提取、规则检查和模型计算。
+它由两部分组成：`SKILL.md` 指导 AI 如何审查，Python 引擎负责提取配置和计算。适合代码评审、超时排查、上线前配置核查。
 
-> 当前适合辅助配置审查。链路由服务级依赖推断，耗时来自静态模型；结果需要结合实际请求路径、运行环境与监控数据核对。已知限制见下文。
+## 看一个具体例子
 
-## 它解决什么问题
+同一个 axios 实例，默认等待 20 秒，但分析接口单独改成 120 秒：
 
-“接口超时了，把 Feign 超时调大一点”可能影响整条链路：浏览器或网关已经放弃，下游仍在执行；如果不同层继续重试，同一业务操作还可能被多次触发。
+```javascript
+const api = axios.create({ timeout: 20000 })
+api.post('/analyze', data, { timeout: 120000 })
+api.post('/chat', data)
+```
 
-Deadline Debt Auditor 把这些分散配置放在一起检查：
+工具会分别记录 `/analyze` 的 120 秒与 `/chat` 的 20 秒；不会把实例默认值套到两个请求上。若请求经过网关和 Feign，还会列出可关联的配置与候选依赖。
 
-| 你想知道 | 工具提供的线索 |
+对于“失败后重试”，报告使用**最多尝试次数与条件**。例如仅 HTTP 429 才继续的 3 次重试，表示最多 4 次尝试，不表示所有超时都会重试。
+
+## 能检查什么
+
+| 场景 | 当前提供的能力 |
 | --- | --- |
-| 网关的等待预算是否容得下下游调用？ | 逐跳超时、尝试次数、退避与模型预算冲突 |
-| 哪些层同时在重试？ | 重试机制、潜在尝试次数乘积与配置证据 |
-| 写请求是否可能重复执行？ | POST / PATCH 等方法上的重试风险提示 |
-| 为什么客户端超时后后端还在跑？ | 在同步调用等模型假设下估算剩余工作时间 |
-| 修改超时以后有没有引入风险？ | 相对 Git 基线的新增问题与链路指标变化 |
+| 配置散落在多个文件 | 提取 Gateway、OpenFeign、Resilience4j、axios 及部分资源等待配置，保留源码证据 |
+| 前端请求经过多层封装 | 用 Tree-sitter 解析 JS/TS/Vue script，跟踪常见 import、别名、re-export、wrapper 参数与请求覆盖 |
+| 多服务共用 Feign 接口库 | 按 Maven 依赖、注册、注入和调用证据关联实际使用方，应用使用方自己的配置 |
+| 多层重试 | 计算已识别策略的潜在尝试次数、退避和共享预算；识别常见有界循环及一次重调回调 |
+| 写接口重复执行风险 | 提示 POST/PATCH 等请求上的重试；请求头标记不能代替服务端幂等证明 |
+| 改配置后有没有恶化 | 比较 Git 基线与工作区，区分新增风险、指标变化与分析退化 |
+
+**前端请求可以按调用点区分；跨服务部分仍是候选依赖图。** 工具不构建完整的运行时接口调用图，也不测量线上 p95/p99。未知目标不会自动连到第一个网关，未能证明的策略不会悄悄当成不重试。
 
 ## 系统架构与分析流水线
 
@@ -40,8 +51,8 @@ flowchart TB
     end
 
     subgraph Ingest["发现与配置解析层"]
-        DISC["discover.py &amp; loaders.py<br/>服务发现 / Profile 合并 / 外部快照"]:::ingest
-        PARSE["props.py / javasrc.py / defaults.py<br/>YAML/Properties 解析 · Java 源码扫描 · 框架默认值"]:::ingest
+        DISC["discover.py &amp; maven.py<br/>模块发现 / 逐模块版本 / 依赖可见性"]:::ingest
+        PARSE["props.py / java_index.py / js_analysis.py<br/>配置合并 · Tree-sitter 语法与符号 · 框架默认值"]:::ingest
     end
 
     subgraph Extractors["7 类框架配置提取器 (scripts/dda/extractors/)"]
@@ -55,7 +66,7 @@ flowchart TB
     subgraph Engine["图构建、区间预算模型与规则求解"]
         GR["graph.py &amp; chains.py<br/>服务依赖图与候选调用链枚举"]:::core
         CALC["interval.py &amp; calculator.py<br/>区间耗时上下界 · 退避与重试乘积"]:::core
-        RULE["rules.py &amp; solver.py &amp; diff.py<br/>风险判定 · SLO 预算求解 · Git 基线对比"]:::core
+        RULE["rules.py &amp; solver.py &amp; diff.py<br/>证据边界 · 风险判定 · 有条件预算求解 · Git 对比"]:::core
     end
 
     subgraph Output["证据锚定交付层"]
@@ -80,9 +91,9 @@ sequenceDiagram
 
     Web->>GW: HTTP Request (前端预算 T_web)
     GW->>Ord: 路由转发 (网关单次超时 T_gw)
-    loop 多层重试放大 (Retry_gw × Retry_feign × Retry_r4j)
-        Ord->>Prod: Feign RPC (单次超时 T_feign + 退避 backoff)
-        Note over GW,Prod: 若下游模型工作时间 > T_gw：上游已放弃，下游仍占线程继续执行
+    loop 满足重试条件时的潜在组合
+        Ord->>Prod: Feign RPC (单次预算 T_feign；失败后按条件退避)
+        Note over GW,Prod: 下游模型工作时间超过 T_gw 且取消未传播时，可能留下继续执行的工作
     end
     Note over Web,Prod: 写操作 (POST/PATCH) 叠加重试 → 触发重复执行风险告警
 ```
@@ -91,11 +102,15 @@ sequenceDiagram
 
 ```text
 deadline-debt-auditor/
+├── requirements.txt                 # 经验证的解析依赖
 ├── SKILL.md                         # Agent Skill 规范与审查工作流指令
 ├── references/                      # 规则说明 (rules.md)、公式口径 (formulas.md)、框架默认值 (defaults.md)
 ├── scripts/
 │   ├── dda.py                       # CLI 入口脚本
 │   └── dda/
+│       ├── maven.py / java_index.py # 模块可见性、共享类型与使用方绑定
+│       ├── js_analysis.py           # 前端跨文件请求、覆盖与有界控制流
+│       ├── analysis.py              # 按因果范围传播分析缺口
 │       ├── pipeline.py              # 端到端扫描管线编排
 │       ├── discover.py / loaders.py # 多模块服务发现与外部配置快照加载
 │       ├── props.py / javasrc.py    # 配置解析与 Java 注解/调用提取
@@ -107,11 +122,11 @@ deadline-debt-auditor/
 └── tests/                           # unit / rules / e2e (fx-basic, fx-healthy) / integration (axios + Spring Boot)
 ```
 
-## 三分钟运行示例
+## 三分钟运行
 
-需要 Python 3.10+。建议安装 PyYAML；缺少它时会降级为功能有限的 YAML 解析器。
+需要 Python 3.10+。完整依赖见 [requirements.txt](requirements.txt)，包含 PyYAML、Tree-sitter 及 JS/TS/Java 语法包；正常扫描无需 Node 或启动业务服务。解析核心固定为经验证的 0.26.1，不兼容的版本会在扫描前明确报错。
 
-以下 PowerShell 命令把仓库、虚拟环境和安装缓存放在 D 盘。其他系统可替换工作目录，并使用相应的虚拟环境 Python 路径。
+以下是 PowerShell 示例，将项目、虚拟环境、缓存和临时文件保存在 D 盘。其他平台按实际目录调整。
 
 ```powershell
 git clone https://github.com/Iwen-source/deadline-debt-auditor.git D:/Codex/deadline-debt-auditor
@@ -120,180 +135,147 @@ New-Item -ItemType Directory -Force .cache/tmp | Out-Null
 $env:TEMP = (Resolve-Path .cache/tmp).Path
 $env:TMP = $env:TEMP
 python -m venv .venv
-.venv/Scripts/python.exe -m pip install --cache-dir .cache/pip PyYAML
+.venv/Scripts/python.exe -m pip install --cache-dir .cache/pip -r requirements.txt
 .venv/Scripts/python.exe scripts/dda.py scan tests/fixtures/fx-basic --deterministic --out .dda/demo
 ```
 
-打开 `.dda/demo/report.md` 阅读结果；`.dda/demo/report.json` 供脚本处理。
+打开 `.dda/demo/report.md`；自动化读取 `.dda/demo/report.json`。
 
-`fx-basic` 故意包含风险，**退出码 2 是预期结果**。当前版本的示例报告包含：
+`fx-basic` 故意包含风险，退出码 **2** 是预期结果。示例的 GET 候选链为 `web-portal → gateway → order-service → product-service`，模型预算为 **8000–10000ms**，潜在尝试放大 **3–6x**。这些是静态模型结果；动态 Retry-After、未核实的 SQL 默认值等会显示为分析缺口。
 
-```text
-候选链：web-portal → gateway → order-service → product-service
-扫描状态：partial（存在未核实默认值、动态 Retry-After）
-模型输出：8000–10000 ms，潜在尝试放大 3–6x
-预算冲突：Gateway 单次 4000 ms，下游模型工作时间 5500 ms
-证据：gateway/src/main/resources/application.yml:9 等
-```
+健康示例可用 `scan tests/fixtures/fx-healthy --out .dda/healthy`，预期退出码为 0。
 
-这些数值展示模型口径，不代表真实请求一定耗时 8 秒或执行 6 次。未核实默认值保留为未知区间，潜在尝试次数还受共享 deadline 和重试条件约束。
+## 扫描自己的项目
 
-## 扫描你的项目
-
-在本工具目录执行，把目标替换为业务仓库路径：
+在工具目录运行，替换目标项目路径：
 
 ```powershell
-# 选择生产环境
-.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-service --profile prod --out .dda/my-service
+.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-project --profile prod --out .dda/my-project
 
-# 展示发现的各环境概览
-.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-service --all-profiles --out .dda/all-profiles
+# 比较发现的各 Spring 环境
+.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-project --all-profiles --out .dda/environments
 
-# 按 3000ms 目标生成候选预算建议
-.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-service --profile prod --slo 3000 --out .dda/budget
+# 对某个入口讨论 3000ms 的目标预算
+.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-project --profile prod --entry gateway --slo 3000 --out .dda/budget
 ```
 
-`--slo` 接受正整数毫秒，生成 `CANDIDATE` / `INFEASIBLE` 预算方案。求解器不增加原本关闭的重试，会用同一模型回代建议，并保留当前资源与本地耗时约束；`runtime_verified=false` 表示运行时仍待验证。缺少 p99 数据时不会承诺业务可用性，`scan` 的退出码也不能证明 SLO 已达标。
+`--slo` 单位为毫秒，必须是正整数。证据不足的链路输出 `INSUFFICIENT_EVIDENCE`，不会生成精确预算或可直接复制的配置。证据完整时可以得到 `CANDIDATE` 或 `INFEASIBLE`，候选预算经过同模型回代，但仍需真实延迟、容量与取消行为验收。
 
-有本地导出的外部配置时可用 `--extra-config`，支持仓库内外的文件或目录，也可重复指定。匹配服务名、共享配置引用或显式映射的快照才会应用；仓库外证据使用 `extra-config:0/<相对路径>` 等稳定标识。远程 Nacos 的实际生效配置需要单独核实。
+远程配置中心导出的本地快照可以重复传入：
 
 ```powershell
-.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-service --profile prod --extra-config D:/Codex/config-snapshots/my-service --out .dda/with-snapshot
+.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-project --profile prod --extra-config D:/Codex/config-snapshots --out .dda/with-config
 ```
 
-配置快照可能包含敏感信息，请按项目要求保存和忽略提交。
+匹配服务名或显式映射的快照才会参与分析。工具不连接 Nacos / Config Server 验证线上生效配置。快照可能含凭据，请妥善保存。
+
+## 相对地址如何关联后端
+
+`baseURL: '/api'` 本身不能证明请求会进入哪个服务。生产环境的反向代理和部署地址通常不在前端源码里，需要补充部署依据。
+
+可在业务项目的 `.dda.yml` 中显式声明，或通过 `--config` 指定独立文件：
+
+```yaml
+frontend_targets:
+  web-portal:                 # package.json 的 name，也可用前端目录相对路径
+    /api: gateway            # 请求 URL 前缀 -> spring.application.name
+    https://billing.example/api: billing-service
+```
+
+映射按最长前缀和路径边界匹配，`/api` 不匹配 `/api2`。它仅为本次分析提供目标证据，不修改应用配置、超时或重试；不存在、重复或仍然动态的目标会保留诊断。
+
+开发环境可以显式传入 `--frontend-mode development`，读取相应环境文件及可静态理解的 Vite 开发代理。默认 production 不使用开发代理作为生产部署证据。
+
+## 报告怎么读
+
+先看扫描范围、环境和分析缺口，再看具体结论。告警数量减少不等于系统更安全。
+
+| 字段 | 含义 |
+| --- | --- |
+| `scan_status=complete` | 已完成受支持输入的静态扫描，仍受模型假设限制 |
+| `partial` / `unsupported` | 存在缺口或没有有效范围，不能当成安全通过 |
+| `binding_status`、`binding_evidence` | 目标关联是否已解析，以及关联依据 |
+| `request_scope`、`endpoints` | 请求调用上下文、方法和路径 |
+| `retries[].conditions` | 重试的错误条件、停止条件等已识别线索 |
+| `analysis_gaps` | 影响当前请求或链路的具体缺口 |
+| `gate_eligible` | 该结论是否具备触发风险阻断的证据 |
+| `module_versions` | 每个 Maven 模块继承得到的版本，不用一个子系统的版本代表全部模块 |
+
+`DEFINITE` 表示在当前证据和模型条件下成立；`POSSIBLE` 是待核查线索。未知耗时用 `[0,∞]`，未知次数用 `[1,∞]`。字段已知比例、静态请求数量均不能当成业务覆盖率或准确率。
+
+证据不足只影响相关结论。例如 SQL 等待未知会阻止精确耗时建议，但不会抹掉“某个已确认写请求明确配置了重试”这一独立事实。
+
+查看单条链或客户端：
+
+```powershell
+.venv/Scripts/python.exe scripts/dda.py explain D:/Codex/my-project --profile prod --chain <chain_id>
+.venv/Scripts/python.exe scripts/dda.py explain D:/Codex/my-project --profile prod --edge ProductClient
+```
+
+扫描使用了 `--config`、`--extra-config`、`--frontend-mode` 或 `--entry` 时，explain 同样传入。
+
+## 修改前后比较
+
+```powershell
+.venv/Scripts/python.exe scripts/dda.py diff D:/Codex/my-project --base HEAD --profile prod --out .dda/change-review
+```
+
+`--base HEAD` 比较当前提交与未提交修改；修改已经提交时，选择修改前的 Git 引用。支持 `--all-profiles`，输出 `diff.md` / `diff.json`。
+
+只改超时或重试预算时，同一请求保留稳定身份，显示 `CHANGED`。新增未知输入记录在 `analysis_regressions` / `possible_slo_breaches`，不把分析退化直接当成确定 SLO 超限。扫描不完整时，不确认消失的问题已修复。
+
+仓内配置读取对应 Git 历史版本；仓外配置是两侧共享覆盖，不能代替历史配置快照。Diff 会在目标项目 `.dda` 内创建并清理基线临时目录，当前拒绝展开含符号链接的基线。
 
 ## 作为 Agent Skill 使用
 
-把**整个仓库目录**作为一个 Skill 文件夹放入宿主支持的 Skill 发现目录，目录名使用 `deadline-debt-auditor`，保留 `SKILL.md`、`scripts/`、`references/` 的相对位置，并确保宿主能调用 Python。
+将整个目录放入宿主支持的 Skill 发现目录，保留 `SKILL.md`、`scripts/`、`references/` 和 `requirements.txt` 的相对位置，并让宿主使用已安装依赖的 Python。
 
-例如，若 Codex 的实际 `CODEX_HOME` 为 `D:/Codex/.codex`，对应目录为：
-
-```text
-D:/Codex/.codex/skills/deadline-debt-auditor/
-├── SKILL.md
-├── scripts/
-└── references/
-```
-
-不同宿主的发现目录与刷新方式可能不同，请以宿主配置为准。仅复制 `SKILL.md` 会丢失计算脚本。
-
-支持显式调用的宿主中，可使用：
+例如实际 `CODEX_HOME` 为 `D:/Codex/.codex` 时，可放在 `D:/Codex/.codex/skills/deadline-debt-auditor/`。各宿主的发现目录和刷新机制以其配置为准。
 
 ```text
-使用 $deadline-debt-auditor 审查 D:/Codex/my-service 的 prod 环境。
-重点检查 Gateway → order-service → product-service 的超时与重试预算。
-列出源码证据、建模假设和未解析项，先给修改建议。
+使用 $deadline-debt-auditor 审查 D:/Codex/my-project 的 prod 环境。
+核查真实入口、请求覆盖、共享 Feign 和重试条件。
+区分自动检出与人工补查，给出源码证据和仍需补充的运行配置。
 ```
 
-独立 CLI 可直接运行；Agent 集成需要在各宿主中另行验收。
-
-## 如何阅读报告
-
-先看“扫描概览与覆盖率”，确认目标服务、环境和入口确实进入扫描，再看具体问题及其证据。
-
-| 输出 | 含义 |
-| --- | --- |
-| `report.md` | 面向开发者的概览、逐跳推导、问题与未解析项 |
-| `report.json` | 节点、边、候选链、指标、问题、证据与预算建议 |
-| `DEFINITE` | 在当前输入、提取结果和模型假设下满足规则条件 |
-| `POSSIBLE` | 未解析配置或动态行为可能影响判定 |
-| `UNKNOWN` / 未解析项 | 工具无法从当前输入确定，需要补充证据 |
-| 无上限 | 当前建模配置未提供有限上限，需要核对来源与框架语义 |
-
-报告顶层 `scan_status` 区分扫描有效性：
-
-| 状态 | 含义 |
-| --- | --- |
-| `complete` | 已完成受支持输入的静态扫描，仍受模型假设限制 |
-| `partial` | 存在未解析项、未核实默认值、盲区、降级解析或路径截断 |
-| `unsupported` | 未识别有效审查范围，不能据此判定安全 |
-
-`partial` / `unsupported` 至少返回 1，配置解析失败会在报告中保留诊断；显式入口不匹配返回参数错误 3。字段已知比例只描述已建模字段，不能当作业务覆盖率或结果准确率。`--all-profiles` 在主报告中保留概览，并把每个环境的完整 JSON 放入 `profiles`，Markdown 同时包含逐环境报告。
-
-查看某条链或某个客户端的推导：
+## 验证与维护
 
 ```powershell
-.venv/Scripts/python.exe scripts/dda.py explain D:/Codex/my-service --profile prod --chain <report中的chain_id>
-.venv/Scripts/python.exe scripts/dda.py explain D:/Codex/my-service --profile prod --edge ProductClient
-```
-
-## 修改后复核
-
-在业务配置修改前保留 Git 基线，修改后执行：
-
-```powershell
-.venv/Scripts/python.exe scripts/dda.py diff D:/Codex/my-service --base HEAD --profile prod --out .dda/change-review
-```
-
-输出 `diff.md` 与 `diff.json`。`--base HEAD` 比较已提交的 HEAD 与当前工作区；配置已经提交时，应选择修改前的提交或目标分支作为基线。
-
-也可用 `diff ... --all-profiles` 比较基线与当前发现的所有环境，`diff.json` 的 `profiles` 保存每个环境完整结果，总退出码取最严重者。
-
-仓库内的 `--config` 和 `--extra-config` 从对应 Git 基线读取历史版本；基线不存在该指定文件时明确报错。仓库外配置作为同一份共享覆盖应用于两侧，报告标记 `shared_external_override=true`，不能替代历史外部配置快照对比。
-
-Diff 只对新增或恶化的 SLO 超限阻断；既有未恶化超限仍需核对。基线或当前扫描不完整时至少返回 1，当前扫描不完整不会将消失的问题确认成已修复。
-
-## 支持范围与已知限制
-
-当前提取器覆盖 axios / axios-retry、Spring Cloud Gateway、OpenFeign、部分 Resilience4j / LoadBalancer / Ribbon / Hystrix 配置，以及 HikariCP、MyBatis、Redis 配置。
-
-| 范围 | 当前边界 |
-| --- | --- |
-| 调用链 | 服务级候选依赖；不等同于真实接口调用图，不完整区分串行、并行、分支与取消传播 |
-| Java / JS / TS | 轻量静态提取；动态代码、跨模块符号与方法调用关系识别有限 |
-| 前端实例 | 文件作用域隔离同名实例；跨模块引用无法关联时标记未解析 |
-| 重试预算 | 识别 axios-retry 共享 / 重置预算；内置退避读取的 Retry-After 按未知上界处理；Resilience4j 独立注解方法分别计算，跨类嵌套与代理生效仍需核对 |
-| 幂等判断 | 请求头、注解与参数名只作为方法级候选证据，不自动消除写重试告警；确认业务保证后可带理由抑制 |
-| 环境配置 | 支持部分 profile 合并与本地快照；不连接远程配置中心验证最终生效值 |
-| 资源耗时 | 默认按资源访问次数与配置超时估算；未配置本地耗时按模型默认值处理 |
-| 未覆盖客户端 | RestTemplate、WebClient、Java DSL 路由等需要人工补查 |
-| Git 基线 | 临时文件在目标 `.dda` 中；当前拒绝展开含符号链接的基线 |
-| 运行时表现 | 不测量 p95/p99，不验证负载下的容量，也不能证明不会重复扣款或发生雪崩 |
-
-“确定性”指相同输入和运行条件下，模型计算可重复。它不表示提取覆盖完整或预测准确。
-
-## 退出码与自动化
-
-| 退出码 | 当前含义 |
-| --- | --- |
-| `0` | scan 完成受支持范围扫描且无 MED 及以上问题、未达阻断阈值；Diff 无新增门禁风险且两侧扫描完整 |
-| `1` | 存在未达到阻断阈值的 MED 及以上问题，或扫描为 `partial` / `unsupported` |
-| `2` | 达到 `--fail-on` 阈值；Diff 也会阻断新增或恶化的 SLO 超限 |
-| `3` | 参数、路径或执行错误 |
-
-默认 `--fail-on high`。`--fail-on none` 仍可能返回 1。CI 通常将任意非零退出码视为失败，若希望只在 2 / 3 时阻断，需要明确处理 1。
-
-建议先在 CI 中保存报告供人工审阅，完成项目级误报、漏报和有效扫描范围验收后再启用阻断。
-
-## 开发与验证
-
-```powershell
-.venv/Scripts/python.exe -m pip install --cache-dir .cache/pip pytest
+.venv/Scripts/python.exe -m pip install --cache-dir .cache/pip 'pytest>=8,<10'
 .venv/Scripts/python.exe -m pytest -q
 ```
 
-测试覆盖计算、规则及 CLI 合成仓库流程，包括幂等候选、独立重试作用域、共享预算、外部快照和多环境 Diff。GitHub Actions 在 Python 3.10 / 3.13 上运行该测试集。
-
-另外保留两组可单独运行的真实库对照：
+验证包含匿名多模块项目、改名和目录变化、正反例与独立代码审查回归。还提供两类真实执行对照：
 
 ```powershell
-# 本地 HTTP 服务：固定版本 axios / axios-retry 的共享预算、网络错误与响应错误条件
+# 真实 axios 执行匿名业务源码，与 CLI 逐请求比较
 npm install --prefix .dda/runtime --cache .cache/npm --ignore-scripts --no-audit --no-fund --save-exact axios@1.22.0 axios-retry@4.5.0
+.venv/Scripts/python.exe tests/integration/request_oracle.py .dda/runtime/node_modules/axios
 node tests/integration/axios_retry.mjs .dda/runtime
 
-# Java 17+、Maven：真实 Spring Boot 3.2.5 + Resilience4j 2.2.0 的 AOP 重试作用域
+# Java 17+ / Maven：共享接口独立 jar、真实 Feign 装配及调用方超时归属
+./tests/integration/shared-feign/run.ps1
+
+# 原有 Resilience4j AOP 作用域对照
 ./tests/integration/spring/run.ps1
 ```
 
-Node 对照已验证默认 / false 共享预算递减、true 重置预算、POST 503 不重试、POST 网络错误可能重试，以及内置退避遵守 Retry-After。Spring 对照的 3 项测试验证独立方法各 3 次、仅配置未注解的方法 1 次、GET 重试不影响独立 POST。集成夹具只验证这些语义，没有验证 Feign 网络调用、全版本兼容性、生产负载或各 Agent 宿主安装。
+GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 同时执行 Node 对照，另有 Java 17 共享 Feign 集成任务。人工项目验收记录及方法见 [验证说明](references/validation.md)。测试通过仅证明这些已验证行为，不代表任意项目、框架版本或生产负载均已覆盖。
 
-```text
-SKILL.md          Agent 的审查流程与结果解读约束
-scripts/dda.py    CLI 入口：scan / explain / diff
-scripts/dda/      发现、提取、建链、计算、规则与报告
-references/       模型假设、规则说明与框架默认值来源
-tests/            单元、规则及合成项目测试
-```
+## 退出码与边界
 
-模型详情见 [计算公式与假设](references/formulas.md)，规则见 [规则手册](references/rules.md)，默认值及核实状态见 [默认值说明](references/defaults.md)。
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 受支持范围扫描完整，且未达到警告或风险门禁条件 |
+| 1 | 存在警告、未知项、分析退化或无有效审查范围 |
+| 2 | 具备阻断依据的风险达到 `--fail-on` 阈值，或 Diff 新增/恶化的确定 SLO 超限 |
+| 3 | 参数、路径或执行错误 |
+
+默认 `--fail-on high`；`--fail-on none` 不消除分析不完整的警告。接入 CI 时先保存报告、完成项目级验收，再决定哪些退出码阻断。
+
+目前不完整支持任意动态 JavaScript、复杂 Maven profiles / 外部父模型、反射及动态注入、跨类代理嵌套、WebClient / RestTemplate / JDK HttpClient 调用预算、完整串并行与取消传播。可识别的缺口会记录；这些边界内的运行行为仍需人工、追踪或实测补充。
+
+- [模型与假设](references/formulas.md)
+- [规则及配置示例](references/rules.md)
+- [框架默认值来源](references/defaults.md)
+- [验证矩阵与复跑方法](references/validation.md)

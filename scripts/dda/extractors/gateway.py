@@ -6,7 +6,7 @@ import re
 from .. import defaults
 from ..graph import ScanContext, Service
 from ..interval import Interval
-from ..model import Edge, Endpoint, Evidence, RetryPolicy, SourceKind, TimeoutPolicy
+from ..model import Edge, Endpoint, Evidence, RetryPolicy, SourceKind, TimeoutPolicy, Unresolved
 from ..units import UnitError, parse_duration
 from . import ensure_target_node, register_extractor, resolve_bool, resolve_count, resolve_time
 
@@ -72,8 +72,41 @@ def extract_gateway(ctx: ScanContext) -> None:
                 timeout=TimeoutPolicy(connect=conn, read=resp, label="connect+response"),
                 retries=route_retries,
                 evidence=evs,
+                binding_evidence=evs,
+                analysis_gaps=_predicate_gaps(svc, f"{rp}.predicates"),
             )
             ctx.graph.add_edge(edge)
+            if edge.analysis_gaps:
+                ctx.unresolved.append(Unresolved("GATEWAY_PREDICATE", "; ".join(edge.analysis_gaps), evs, edge.id))
+
+
+def _predicate_gaps(svc: Service, prefix: str) -> list[str]:
+    """Path/Method 之外的条件不能被省略后当成无条件路由。"""
+    gaps = []
+    seen: set[str] = set()
+    index = 0
+    while True:
+        short = svc.props.get(f"{prefix}[{index}]")
+        name = svc.props.get(f"{prefix}[{index}].name")
+        if short is None and name is None:
+            break
+        value = short or name
+        kind = value.value.split('=', 1)[0].strip().lower()
+        if kind in seen:
+            gaps.append(f"同一路由重复 {kind} 谓词，其 AND 交集尚未完整求值")
+        seen.add(kind)
+        if kind not in ('path', 'method') or value.source == SourceKind.UNKNOWN:
+            gaps.append(f"网关路由谓词 {kind or 'UNKNOWN'} 尚未纳入请求匹配")
+        elif kind == 'path':
+            if short:
+                patterns = [short.value]
+            else:
+                patterns = [entry.value for key in svc.props.children(f'{prefix}[{index}].args')
+                            for entry in svc.props.list_values(f'{prefix}[{index}].args.{key}')]
+            if any(re.search(r'\{[^}]*:', pattern) for pattern in patterns):
+                gaps.append("带正则约束的 Path 变量尚未完整求值")
+        index += 1
+    return gaps
 
 
 def _extract_predicates(ctx: ScanContext, svc: Service, prefix: str) -> list[Endpoint]:

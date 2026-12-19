@@ -162,10 +162,18 @@ class JavaFile:
         self.nc, self.ns = mask(text)
         self.idx = LineIndex(text)
         self.members = self._scan(0, len(text))
+        self.static_imports = re.findall(r"\bimport\s+static\s+([\w.*]+)\s*;", self.nc)
+        self.imports = re.findall(r"\bimport\s+(?!static\b)([\w.*]+)\s*;", self.nc, re.M)
         self.package = ""
         m = re.search(r"^\s*package\s+([\w.]+)\s*;", self.ns, re.M)
         if m:
             self.package = m.group(1)
+
+    def qualified_name(self, member: Member) -> str:
+        enclosing = [t for t in self.types() if t is not member and t.body and member.body
+                     and t.body[0] < member.body[0] < t.body[1]]
+        enclosing.sort(key=lambda t: t.body[0])
+        return ".".join(filter(None, [self.package, *(t.name for t in enclosing), member.name]))
 
     def line(self, pos: int) -> int:
         return self.idx.line(pos)

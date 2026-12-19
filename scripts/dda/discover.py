@@ -68,7 +68,7 @@ def walk(root: Path, excludes: list[str]) -> tuple[list[Module], list[FrontendAp
                              and not _excluded(f"{rel}/{x}".lstrip("/"), excludes))
         res = d / "src" / "main" / "resources"
         java = d / "src" / "main" / "java"
-        if res.is_dir() or java.is_dir():
+        if res.is_dir() or java.is_dir() or "pom.xml" in filenames:
             pom = d / "pom.xml"
             pom_text = pom.read_text(encoding="utf-8", errors="replace") if pom.exists() else ""
             jfiles = sorted(java.rglob("*.java")) if java.is_dir() else []
@@ -102,61 +102,8 @@ def _line_of(text: str, needle: str) -> int:
 
 
 def detect_versions(root: Path, modules: list[Module]) -> VersionInfo:
-    vi = VersionInfo()
-    poms = []
-    rp = root / "pom.xml"
-    if rp.exists():
-        poms.append((rp, rp.read_text(encoding="utf-8", errors="replace")))
-    poms += [(m.path / "pom.xml", m.pom_text) for m in modules if m.pom_text]
-    props: dict[str, str] = {}
-    parsed = []
-    for p, text in poms:
-        try:
-            x = ET.fromstring(text)
-        except ET.ParseError:
-            continue
-        _strip_ns(x)
-        parsed.append((p, text, x))
-        pr = x.find("properties")
-        if pr is not None:
-            for c in pr:
-                if isinstance(c.tag, str) and c.text:
-                    props.setdefault(c.tag, c.text.strip())
-
-    def res(v: str | None) -> str | None:
-        if not v:
-            return v
-        for _ in range(5):
-            m = re.search(r"\$\{([^}]+)\}", v)
-            if not m or m.group(1) not in props:
-                break
-            v = v.replace(m.group(0), props[m.group(1)])
-        return v
-
-    for p, text, x in parsed:
-        rel = p.relative_to(root).as_posix()
-        par = x.find("parent")
-        if par is not None and (par.findtext("artifactId") or "") in ("spring-boot-starter-parent", "spring-boot-dependencies"):
-            if not vi.spring_boot:
-                vi.spring_boot = res(par.findtext("version"))
-                vi.evidence.append(Evidence(rel, _line_of(text, "spring-boot-starter-parent"), "spring-boot", vi.spring_boot or ""))
-        for dep in x.iter("dependency"):
-            aid = dep.findtext("artifactId") or ""
-            ver = res(dep.findtext("version"))
-            if aid == "spring-boot-dependencies" and not vi.spring_boot:
-                vi.spring_boot = ver
-                vi.evidence.append(Evidence(rel, _line_of(text, aid), "spring-boot", ver or ""))
-            elif aid == "spring-cloud-dependencies" and not vi.spring_cloud:
-                vi.spring_cloud = ver
-                vi.evidence.append(Evidence(rel, _line_of(text, aid), "spring-cloud", ver or ""))
-            elif aid == "spring-cloud-alibaba-dependencies" and not vi.spring_cloud_alibaba:
-                vi.spring_cloud_alibaba = ver
-                vi.evidence.append(Evidence(rel, _line_of(text, aid), "spring-cloud-alibaba", ver or ""))
-    if not vi.spring_boot:
-        for k in ("spring-boot.version", "spring.boot.version"):
-            if k in props:
-                vi.spring_boot = props[k]
-    return vi
+    from .maven import MavenIndex
+    return MavenIndex(modules).summary()
 
 
 def has_dep(pom_text: str, artifact: str) -> bool:

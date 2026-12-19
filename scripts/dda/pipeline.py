@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from .calculator import compute_chain
 from .chains import build_chains, select_entries
 from .config import load_config
-from .discover import Module, detect_versions, has_dep, walk
+from .discover import Module, has_dep, walk
 from .extractors import run_all_extractors
 from .graph import ScanContext, Service
 from .interval import Interval
-from .model import Chain, ChainMetrics, Evidence, Finding, Node, SourceKind, Unresolved
+from .model import Chain, ChainMetrics, Evidence, Finding, Node, SourceKind, Unresolved, stable_id
 from .props import EXTS, build_property_set, list_profiles, read_config_file
 from .report import build_json_report, compute_exit_code, render_json, render_markdown, scan_status
 from .rules import evaluate_rules
@@ -109,18 +110,30 @@ def run_scan(
     deterministic: bool = False,
     force_fallback_yaml: bool = False,
 ) -> ScanResult:
+    try:
+        parser_version = version('tree-sitter')
+    except PackageNotFoundError:
+        parser_version = None
+    if parser_version != '0.26.1':
+        raise ValueError(f'需要已验证的 tree-sitter==0.26.1，当前为 {parser_version or "未安装"}；请安装 requirements.txt')
     root = repo.resolve()
     if slo_ms is not None and slo_ms <= 0:
         raise ValueError("--slo 必须为正整数毫秒")
     cfg_file = config_path.resolve() if config_path else (root / ".dda.yml")
     cfg, cfg_warns = load_config(cfg_file if cfg_file.exists() else None)
+    cfg['_parser_version'] = parser_version
     if frontend_mode:
         cfg["frontend_mode"] = frontend_mode
     eff_profile = profile or cfg.get("profile")
 
     modules, fronts = walk(root, cfg.get("exclude") or [])
-    versions = detect_versions(root, modules)
-    ctx = ScanContext(root=root, cfg=cfg, versions=versions, fronts=fronts)
+    from .maven import MavenIndex
+    from .java_index import JavaIndex
+    maven = MavenIndex(modules)
+    versions = maven.summary()
+    ctx = ScanContext(root=root, cfg=cfg, versions=versions, fronts=fronts, modules=modules,
+                      module_versions={m.rel: maven.versions(m.rel) for m in modules})
+    ctx.java_index = JavaIndex(root, modules, maven)
     for w in cfg_warns:
         ctx.infos.append(("CONFIG_WARN", w, []))
     if modules and not versions.spring_boot and not versions.spring_cloud:
@@ -141,6 +154,7 @@ def run_scan(
             evidence_paths.setdefault(path, label)
     all_claimed: set[Path] = set()
     active_seen: list[str] = []
+    staged_services = []
 
     # 第一遍：加载每个模块基础配置以识别服务名、端口、是否网关
     probed: list[tuple[Module, object, list[str], list[str], list[Unresolved], bool]] = []
@@ -199,19 +213,38 @@ def run_scan(
             port=port,
             profiles=act,
             config_files=ufiles,
+            version=ctx.module_versions.get(mod.rel),
         )
-        ctx.services[svc_name] = svc
-        local_v = float((cfg.get("local_ms") or {}).get(svc_name, 0))
+        staged_services.append(svc)
+
+    service_names = {}
+    for svc in staged_services:
+        service_names.setdefault(svc.name.lower(), []).append(svc)
+    for svc in staged_services:
+        duplicates = service_names[svc.name.lower()]
+        if len(duplicates) > 1:
+            svc.identity = f"{'gw' if svc.is_gateway else 'svc'}:{svc.name}@{stable_id(svc.module.rel)}"
+        ctx.services[svc.node_id if len(duplicates) > 1 else svc.name] = svc
+        local_values = cfg.get('local_ms') or {}
+        local_v = float(local_values.get(svc.node_id, local_values.get(svc.name, 0)))
         ctx.graph.add_node(
             Node(
                 id=svc.node_id,
-                kind="GW" if is_gw else "SVC",
-                name=svc_name,
-                module_path=mod.rel,
-                port=port,
+                kind="GW" if svc.is_gateway else "SVC",
+                name=svc.name,
+                module_path=svc.module.rel,
+                port=svc.port,
                 local_ms=Interval.exact(local_v),
             )
         )
+    for name, services in service_names.items():
+        if len(services) > 1:
+            ctx.unresolved.append(Unresolved(
+                'AMBIGUOUS_SERVICE',
+                f'服务名 {name!r} 出现在多个模块，已隔离节点；按名称关联时需要额外证据',
+                [Evidence(f'{svc.module.rel}/pom.xml'.lstrip('/'), 1, 'service module', svc.module.rel)
+                 for svc in services], 'service-name:' + name,
+            ))
 
     for ef in extra_files:
         if ef not in all_claimed:
@@ -223,6 +256,30 @@ def run_scan(
                                               "显式提供的配置未参与计算，需核对服务名或 extra_config_map"))
 
     run_all_extractors(ctx)
+    for edge in ctx.graph.edges.values():
+        if edge.callee.startswith('ext:ambiguous-service:'):
+            edge.binding_status = 'AMBIGUOUS'
+            edge.analysis_gaps.append('服务名对应多个独立模块，未选择其中一个目标')
+    # 解析缺口按服务的实际可见模块和父链传播；独立子系统不互相污染。
+    model_scopes = {}
+    for svc in ctx.services.values():
+        visible = maven.visible(svc.module.rel)
+        model_scopes[svc.node_id] = visible | {
+            parent for module in visible for parent in maven.lineage(module)
+        }
+
+    def record_model_gap(kind, module, file, message):
+        evidence = [Evidence(file, 1, kind, message)]
+        affected = [node for node, scope in model_scopes.items() if module in scope]
+        for impact in affected or ['module:' + module]:
+            ctx.unresolved.append(Unresolved(kind, message, evidence, impact))
+
+    for rel, message in dict.fromkeys(ctx.java_index.issues):
+        owners = [m.rel for m in modules if rel.startswith(m.rel + '/') or not m.rel]
+        owner = max(owners, key=len) if owners else ''
+        record_model_gap('JAVA_PARSE_GAP', owner, rel, message)
+    for rel, message in dict.fromkeys(maven.issues):
+        record_model_gap('MAVEN_MODEL_GAP', rel, f'{rel}/pom.xml'.lstrip('/'), message)
     for svc in ctx.services.values():
         ctx.unresolved.extend(svc.props.unresolved)
 
@@ -245,7 +302,7 @@ def run_scan(
     for record in [*ctx.unresolved, *findings]:
         for evidence in record.evidence:
             ctx.ev(evidence)
-    ctx.unresolved = list({(u.kind, u.message, tuple(e.id for e in u.evidence)): u
+    ctx.unresolved = list({(u.kind, u.message, u.impact, tuple(e.id for e in u.evidence)): u
                            for u in ctx.unresolved}.values())
 
     prof_label = eff_profile or (",".join(active_seen) if active_seen else "default")

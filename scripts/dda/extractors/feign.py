@@ -37,94 +37,123 @@ def extract_feign(ctx: ScanContext) -> None:
         bean_configs, global_beans = _scan_config_beans(ctx, svc)
         cb_enabled, cb_ev = _circuitbreaker_enabled(ctx, svc)
 
-        for jf in svc.java(ctx.root):
-            for t in jf.types():
-                fa = ann(t, "FeignClient")
-                if not fa:
-                    continue
-                ev = ctx.ev(Evidence(jf.rel, fa.line, f"@FeignClient({t.name})", fa.raw))
-                raw_name = _arg_str(svc, fa.args.get("name") or fa.args.get("value"))
-                ctx_id = _arg_str(svc, fa.args.get("contextId")) or raw_name or t.name
-                raw_url = _arg_str(svc, fa.args.get("url"))
-                base_path = _arg_str(svc, fa.args.get("path")) or ""
+        for jf, t, binding, binding_evidence, gaps in ctx.java_index.candidates(ctx, svc):
+            fa = ann(t, "FeignClient")
+            if not fa:
+                continue
+            ev = ctx.ev(Evidence(jf.rel, fa.line, f"@FeignClient({t.name})", fa.raw))
+            name_expr = fa.args.get("name") or fa.args.get("value")
+            visible = ctx.java_index.visible_types(svc.module)
+            def argument(expression):
+                return _arg_str(svc, expression, ctx.java_index, jf, t, visible)
+            raw_name = argument(name_expr)
+            ctx_id = argument(fa.args.get("contextId")) or raw_name or t.name
+            url_expr = fa.args.get("url")
+            raw_url = argument(url_expr)
+            base_path = argument(fa.args.get("path")) or ""
 
-                callee = ensure_target_node(ctx, None if raw_url else raw_name, raw_url, ev)
-                endpoints, idem_evs = _extract_endpoints(ctx, jf, t, base_path, markers)
+            if name_expr and raw_name is None:
+                binding = "UNKNOWN"
+                gaps = [*gaps, "Feign目标表达式无法静态求值"]
+                ctx.unresolved.append(Unresolved("FEIGN_TARGET_UNKNOWN", f"{svc.name}: 无法求值Feign目标 {name_expr}", [ev]))
+            dynamic_url = url_expr is not None and raw_url is None
+            for key in ("url", "path", "contextId"):
+                if key in fa.args and argument(fa.args[key]) is None:
+                    binding = "UNKNOWN"
+                    gaps = [*gaps, f"Feign {key} 表达式无法静态求值"]
+            callee = ensure_target_node(ctx, None if raw_url or dynamic_url else raw_name, raw_url, ev)
+            endpoints, idem_evs = _extract_endpoints(ctx, jf, t, base_path, markers)
 
-                # YAML 配置：contextId -> name -> default
-                conn_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "connect-timeout")
-                read_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "read-timeout")
-                retryer_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "retryer")
+            # YAML 配置：contextId -> name -> default
+            conn_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "connect-timeout")
+            read_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "read-timeout")
+            retryer_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "retryer")
 
-                # 配置类 Bean（configuration=X.class 或全局 @Configuration）
-                cfg_classes = _parse_class_refs(fa.args.get("configuration", ""))
-                bean_opt = None
-                bean_ret = None
-                for cn in cfg_classes:
-                    if cn in bean_configs:
-                        bean_opt = bean_opt or bean_configs[cn].get("options")
-                        bean_ret = bean_ret or bean_configs[cn].get("retryer")
-                if global_beans:
-                    bean_opt = bean_opt or global_beans.get("options")
-                    bean_ret = bean_ret or global_beans.get("retryer")
+            # 配置类 Bean（configuration=X.class 或全局 @Configuration）
+            cfg_classes = _parse_class_refs(fa.args.get("configuration", ""))
+            bean_opt = None
+            bean_ret = None
+            for cn in cfg_classes:
+                resolved = ctx.java_index.resolve(jf, cn, visible)
+                if resolved in bean_configs:
+                    bean_opt = bean_opt or bean_configs[resolved].get("options")
+                    bean_ret = bean_ret or bean_configs[resolved].get("retryer")
+                elif resolved is None:
+                    binding = "UNKNOWN"
+                    gaps = [*gaps, f"无法唯一解析Feign配置类 {cn}"]
+            if global_beans:
+                bean_opt = bean_opt or global_beans.get("options")
+                bean_ret = bean_ret or global_beans.get("retryer")
+            priority = svc.props.get("spring.cloud.openfeign.client.default-to-properties")
+            if priority is not None and priority.value.lower() == "false":
+                binding = "UNKNOWN"
+                gaps = [*gaps, "Feign default-to-properties=false 的Bean优先级尚未建模"]
 
-                if conn_res is not None:
-                    conn_tv = resolve_time(ctx, conn_res, "int_ms")
-                elif bean_opt is not None:
-                    conn_tv = bean_opt[0]
+            if conn_res is not None:
+                conn_tv = resolve_time(ctx, conn_res, "int_ms")
+            elif bean_opt is not None:
+                conn_tv = bean_opt[0]
+            else:
+                conn_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.connect")
+
+            if read_res is not None:
+                read_tv = resolve_time(ctx, read_res, "int_ms")
+            elif bean_opt is not None:
+                read_tv = bean_opt[1]
+            else:
+                read_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.read")
+
+            retries: list[RetryPolicy] = []
+            if retryer_res is not None and "NEVER_RETRY" not in retryer_res.value:
+                rev = ctx.ev(retryer_res.evidence)
+                if "Default" in retryer_res.value:
+                    retries.append(_default_feign_retryer(ctx, [rev], SourceKind.EXPLICIT))
                 else:
-                    conn_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.connect")
+                    ctx.unresolved.append(
+                        Unresolved("DYNAMIC_CODE", f"自定义 Feign Retryer {retryer_res.value}", [rev])
+                    )
+                    retries.append(
+                        RetryPolicy("feign-retryer", Interval(1.0, float("inf"), (rev.id,)), [], False, False,
+                                    None, "LOW", SourceKind.UNKNOWN, [rev], order=80)
+                    )
+            elif retryer_res is None and bean_ret is not None:
+                retries.append(bean_ret)
 
-                if read_res is not None:
-                    read_tv = resolve_time(ctx, read_res, "int_ms")
-                elif bean_opt is not None:
-                    read_tv = bean_opt[1]
-                else:
-                    read_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.read")
+            extra_caps: list[tuple[str, TimeValue]] = []
+            if cb_enabled:
+                tl_tv = _resolve_cb_timelimiter(ctx, svc, ctx_id, raw_name, t.name, cb_ev)
+                extra_caps.append(("openfeign-circuitbreaker-timelimiter", tl_tv))
 
-                retries: list[RetryPolicy] = []
-                if retryer_res is not None and "NEVER_RETRY" not in retryer_res.value:
-                    rev = ctx.ev(retryer_res.evidence)
-                    if "Default" in retryer_res.value:
-                        retries.append(_default_feign_retryer(ctx, [rev], SourceKind.EXPLICIT))
-                    else:
-                        ctx.unresolved.append(
-                            Unresolved("DYNAMIC_CODE", f"自定义 Feign Retryer {retryer_res.value}", [rev])
-                        )
-                        retries.append(
-                            RetryPolicy("feign-retryer", Interval(1.0, float("inf"), (rev.id,)), [], False, False,
-                                        None, "LOW", SourceKind.UNKNOWN, [rev], order=80)
-                        )
-                elif retryer_res is None and bean_ret is not None:
-                    retries.append(bean_ret)
-
-                extra_caps: list[tuple[str, TimeValue]] = []
-                if cb_enabled:
-                    tl_tv = _resolve_cb_timelimiter(ctx, svc, ctx_id, raw_name, t.name, cb_ev)
-                    extra_caps.append(("openfeign-circuitbreaker-timelimiter", tl_tv))
-
-                edge = Edge(
-                    id=f"{svc.node_id}->{callee}:{t.name}",
-                    caller=svc.node_id,
-                    callee=callee,
-                    kind="FEIGN",
-                    client_name=t.name,
-                    endpoints=endpoints,
-                    timeout=TimeoutPolicy(connect=conn_tv, read=read_tv, label="connect+read"),
-                    retries=retries,
-                    idempotency_evidence=idem_evs,
-                    evidence=[ev],
-                    extra_caps=extra_caps,
-                )
-                # 把接口简单名与 contextId/serviceName 记到 metadata 供 resilience4j 匹配
-                ctx.graph.add_edge(edge)
+            edge = Edge(
+                id=f"{svc.node_id}->{callee}:{jf.qualified_name(t)}",
+                caller=svc.node_id,
+                callee=callee,
+                kind="FEIGN",
+                client_name=t.name,
+                endpoints=endpoints,
+                timeout=TimeoutPolicy(connect=conn_tv, read=read_tv, label="connect+read"),
+                retries=retries,
+                idempotency_evidence=idem_evs,
+                evidence=[ev],
+                extra_caps=extra_caps,
+                binding_status=binding,
+                binding_evidence=[ctx.ev(e) for e in binding_evidence],
+                request_scope=jf.qualified_name(t),
+                analysis_gaps=gaps,
+            )
+            # 把接口简单名与 contextId/serviceName 记到 metadata 供 resilience4j 匹配
+            ctx.graph.add_edge(edge)
+            if gaps:
+                ctx.unresolved.append(Unresolved("FEIGN_BINDING_GAP", f"{svc.name}: {jf.qualified_name(t)}: {'; '.join(gaps)}", [ev]))
 
 
-def _arg_str(svc: Service, raw: str | None) -> str | None:
+def _arg_str(svc: Service, raw: str | None, index=None, jf=None, owner=None, visible=None) -> str | None:
     if not raw:
         return None
     lit = literal(raw)
-    s = lit if lit is not None else raw.strip()
+    s = lit if lit is not None else (index.string_constant(jf, raw, visible, jf.qualified_name(owner)) if index else None)
+    if s is None:
+        return None
     val, kind, _ = svc.props.resolve_placeholders(s)
     return None if kind == SourceKind.UNKNOWN else val
 
@@ -189,7 +218,7 @@ def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str
 
 
 def _parse_class_refs(raw: str) -> list[str]:
-    return [m.group(1) for m in re.finditer(r"([A-Za-z_]\w*)\s*\.\s*class", raw)]
+    return [m.group(1) for m in re.finditer(r"([A-Za-z_][\w.]*)\s*\.\s*class", raw)]
 
 
 def _default_feign_retryer(ctx: ScanContext, evs: list[Evidence], src: SourceKind) -> RetryPolicy:
@@ -210,7 +239,9 @@ def _default_feign_retryer(ctx: ScanContext, evs: list[Evidence], src: SourceKin
 def _scan_config_beans(ctx: ScanContext, svc: Service) -> tuple[dict[str, dict], dict]:
     by_class: dict[str, dict] = {}
     global_beans: dict = {}
-    for jf in svc.java(ctx.root):
+    visible = ctx.java_index.maven.visible(svc.module.rel)
+    local = {jf.rel for jf in svc.java(ctx.root)}
+    for jf in [jf for rel in sorted(visible) for jf in ctx.java_index.files.get(rel, [])]:
         for t in jf.types():
             is_global = ann(t, "Configuration") is not None
             info: dict = {}
@@ -243,8 +274,8 @@ def _scan_config_beans(ctx: ScanContext, svc: Service) -> tuple[dict[str, dict],
                 info["retryer"] = _parse_retryer_args(ctx, args, ev)
 
             if info:
-                by_class[t.name] = info
-                if is_global:
+                by_class[jf.qualified_name(t)] = info
+                if is_global and jf.rel in local:
                     global_beans.update(info)
     return by_class, global_beans
 

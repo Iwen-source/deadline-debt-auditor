@@ -19,11 +19,13 @@ class Service:
     port: int | None
     profiles: list[str]
     config_files: list[str]
+    version: VersionInfo | None = None
     _java: list[JavaFile] | None = None
+    identity: str = ''
 
     @property
     def node_id(self) -> str:
-        return f"{'gw' if self.is_gateway else 'svc'}:{self.name}"
+        return self.identity or f"{'gw' if self.is_gateway else 'svc'}:{self.name}"
 
     def java(self, root: Path) -> list[JavaFile]:
         if self._java is None:
@@ -76,6 +78,10 @@ class ScanContext:
     frontend_overrides: list[Evidence] = field(default_factory=list)
     infos: list[tuple[str, str, list[Evidence]]] = field(default_factory=list)      # (rule, message, evidence)
     degraded: bool = False
+    frontend_stats: dict[str, int] = field(default_factory=dict)
+    modules: list[Module] = field(default_factory=list)
+    module_versions: dict[str, VersionInfo] = field(default_factory=dict)
+    java_index: object | None = None
 
     def ev(self, e: Evidence) -> Evidence:
         if e.id not in self.evidence:
@@ -88,10 +94,8 @@ class ScanContext:
     def service_by_port(self, port: int | None) -> Service | None:
         if port is None:
             return None
-        for s in self.services.values():
-            if s.port == port:
-                return s
-        return None
+        matches = [s for s in self.services.values() if s.port == port]
+        return matches[0] if len(matches) == 1 else None
 
     def gateways(self) -> list[Service]:
         return [s for s in self.services.values() if s.is_gateway]

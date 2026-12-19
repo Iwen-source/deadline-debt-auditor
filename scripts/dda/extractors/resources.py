@@ -12,7 +12,9 @@ def extract_resources(ctx: ScanContext) -> None:
     for svc in ctx.services.values():
         ps = svc.props
         svc_node = ctx.graph.nodes[svc.node_id]
-        svc_ops = local_ops_cfg.get(svc.name, {}) if isinstance(local_ops_cfg.get(svc.name), dict) else {}
+        resource_scope = svc.node_id.split(':', 1)[1]
+        operations = local_ops_cfg.get(svc.node_id, local_ops_cfg.get(svc.name, {}))
+        svc_ops = operations if isinstance(operations, dict) else {}
 
         # 1) 数据库（存在 spring.datasource.* 或 mybatis* 配置时建模）
         has_db = (
@@ -48,7 +50,7 @@ def extract_resources(ctx: ScanContext) -> None:
 
             evs = list(dict.fromkeys(hk_tv.evidence + stmt_tv.evidence))
             note = f"hikari_wait={hk_tv.interval.fmt()} + stmt_timeout={stmt_tv.interval.fmt()}"
-            rid = f"res:{svc.name}/db"
+            rid = f"res:{resource_scope}/db"
             db_ops = int(svc_ops.get("db", 1))
             ctx.graph.add_node(
                 Node(
@@ -71,7 +73,7 @@ def extract_resources(ctx: ScanContext) -> None:
             hit = ps.first("spring.data.redis.timeout", "spring.redis.timeout")
             r_res = hit[1] if hit else None
             r_tv = resolve_time(ctx, r_res, "duration", default_id="redis.lettuce.timeout")
-            rid = f"res:{svc.name}/redis"
+            rid = f"res:{resource_scope}/redis"
             redis_ops = int(svc_ops.get("redis", 1))
             ctx.graph.add_node(
                 Node(

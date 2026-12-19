@@ -136,7 +136,7 @@ def test_retry_config_alone_not_applied(work_tmp):
     assert all(m.amplification.hi == 1 for m in r.metrics_map.values())
 
 
-def test_ambiguous_client_simple_names_are_reported(work_tmp):
+def test_same_package_client_is_distinguished_from_other_package(work_tmp):
     backend(work_tmp, body='@Retry(name="r") public String first() { return c.p(); }')
     write(work_tmp, "order/src/main/java/other/P.java", '''package other;
 import org.springframework.cloud.openfeign.FeignClient;
@@ -145,8 +145,12 @@ import org.springframework.web.bind.annotation.GetMapping;
 interface ProdClient { @GetMapping("/other") String p(); }
 ''')
     r = run_scan(work_tmp)
-    assert any("FeignClient ProdClient" in u.message and u.kind == "BLINDSPOT" for u in r.ctx.unresolved)
-    assert len([e for e in r.ctx.graph.edges.values() if e.kind == "FEIGN"]) == 2
+    retried = [e for e in r.ctx.graph.edges.values() if e.kind == "FEIGN" and e.retries]
+    assert len(retried) == 1
+    assert retried[0].request_scope == "demo.ProdClient"
+    other = next(e for e in r.ctx.graph.edges.values() if e.request_scope == "other.ProdClient")
+    assert not other.retries
+    assert [ep.path for ep in other.endpoints] == ["/other"]
 
 
 def test_independent_retry_methods_do_not_multiply_or_affect_post(work_tmp):

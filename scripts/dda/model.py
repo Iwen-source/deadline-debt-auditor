@@ -83,6 +83,7 @@ class RetryPolicy:
     evidence: list[Evidence] = field(default_factory=list)
     endpoints: list[str] | None = None  # 只对这些 Endpoint(“METHOD path”) 生效；None = 整条边
     order: int = 50                     # 嵌套顺序：小 = 外层
+    conditions: list[str] = field(default_factory=list)
 
     def applies(self, mc: str, edge_methods: set[str | None]) -> bool:
         """该机制在方法类 mc 下是否会重试。"""
@@ -109,7 +110,8 @@ class RetryPolicy:
                 "exponential": self.exponential,
                 "applies_to_methods": sorted(self.applies_to_methods) if self.applies_to_methods is not None else None,
                 "confidence": self.confidence, "source": self.source.value,
-                "endpoints": self.endpoints, "evidence": [e.id for e in self.evidence]}
+                "endpoints": self.endpoints, "conditions": list(self.conditions),
+                "evidence": [e.id for e in self.evidence]}
 
 
 @dataclass
@@ -176,6 +178,12 @@ class Edge:
     idempotency_evidence: list[Evidence] = field(default_factory=list)
     evidence: list[Evidence] = field(default_factory=list)
     extra_caps: list[tuple[str, TimeValue]] = field(default_factory=list)  # 其他单次上限（如断路器默认 TimeLimiter）
+    binding_status: str = "RESOLVED"
+    binding_evidence: list[Evidence] = field(default_factory=list)
+    request_scope: str = ""
+    analysis_gaps: list[str] = field(default_factory=list)
+    retry_status: str = "KNOWN"
+    route_ids: list[str] | None = None
 
     def methods(self) -> set[str | None]:
         return {e.method.upper() if e.method else None for e in self.endpoints}
@@ -183,6 +191,10 @@ class Edge:
     def to_json(self) -> dict:
         return {"id": self.id, "caller": self.caller, "callee": self.callee, "kind": self.kind,
                 "client_name": self.client_name,
+                "binding_status": self.binding_status,
+                "binding_evidence": [e.id for e in self.binding_evidence],
+                "request_scope": self.request_scope, "analysis_gaps": list(self.analysis_gaps),
+                "retry_status": self.retry_status, "route_ids": self.route_ids,
                 "endpoints": [{"method": e.method, "path": e.path, "evidence": e.evidence.id if e.evidence else None,
                                "idempotency_evidence": [ev.id for ev in e.idempotency_evidence]}
                               for e in self.endpoints],
@@ -204,11 +216,13 @@ class Chain:
     truncated_cycle: bool = False
     note: str = ""
     truncated_depth: bool = False
+    analysis_gaps: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict:
         return {"id": self.id, "entry": self.entry, "nodes": self.nodes, "edges": self.edges,
                 "method_class": self.method_class, "has_siblings": self.has_siblings,
-                "truncated_cycle": self.truncated_cycle, "truncated_depth": self.truncated_depth, "note": self.note}
+                "truncated_cycle": self.truncated_cycle, "truncated_depth": self.truncated_depth,
+                "note": self.note, "analysis_gaps": list(self.analysis_gaps)}
 
 
 @dataclass
@@ -262,6 +276,8 @@ class Finding:
     chain_ids: list[str] = field(default_factory=list)
     suppressed: bool = False
     suppress_reason: str = ""
+    gate_eligible: bool = True
+    assumptions: list[str] = field(default_factory=list)
 
     @property
     def key(self) -> tuple:
@@ -271,7 +287,8 @@ class Finding:
         return {"rule": self.rule, "severity": self.severity, "certainty": self.certainty,
                 "method_class": self.method_class, "edge_ids": self.edge_ids, "chain_ids": sorted(self.chain_ids),
                 "message": self.message, "evidence": [e.id for e in self.evidence],
-                "suggestion": self.suggestion, "suppressed": self.suppressed, "suppress_reason": self.suppress_reason}
+                "suggestion": self.suggestion, "suppressed": self.suppressed, "suppress_reason": self.suppress_reason,
+                "gate_eligible": self.gate_eligible, "assumptions": list(self.assumptions)}
 
 
 @dataclass

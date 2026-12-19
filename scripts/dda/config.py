@@ -13,6 +13,7 @@ DEFAULTS = {
     "profile": None,
     "frontend_mode": "production",
     "extra_config_map": {},
+    "frontend_targets": {},
     "env": {},
     "local_ms": {},
     "local_ops": {},
@@ -91,6 +92,8 @@ def load_config(path: Path | None) -> tuple[dict, list[str]]:
         else:
             warns.append(f".dda.yml 未知字段: {k}")
     _validate(cfg)
+    cfg['_config_source'] = f'project-config:{path.name}'
+    cfg['_config_lines'] = {fact.key: fact.line for fact in facts}
     if "unknown_attempts_max" in (data.get("thresholds") or {}):
         warns.append("thresholds.unknown_attempts_max 已弃用；无法确定的重试次数按 [1, ∞]，不以分析截断值冒充真实上限")
     return cfg, warns
@@ -107,7 +110,7 @@ def _number(value, label: str, minimum: float = 0, integer: bool = False) -> flo
 
 
 def _validate(cfg: dict) -> None:
-    for key in ("thresholds", "env", "extra_config_map", "local_ms", "local_ops", "p99_ms"):
+    for key in ("thresholds", "env", "extra_config_map", "frontend_targets", "local_ms", "local_ops", "p99_ms"):
         if not isinstance(cfg[key], dict):
             raise ValueError(f"{key} 必须是映射")
     for key in ("exclude", "idempotency_markers"):
@@ -138,3 +141,10 @@ def _validate(cfg: dict) -> None:
     for name, targets in cfg["extra_config_map"].items():
         if not isinstance(targets, list) or any(not isinstance(v, str) for v in targets):
             raise ValueError(f"extra_config_map.{name} 必须是服务名列表")
+    for app, targets in cfg['frontend_targets'].items():
+        if not isinstance(app, str) or not app.strip() or not isinstance(targets, dict):
+            raise ValueError('frontend_targets 必须按前端名称或目录映射 URL 前缀与服务名')
+        for prefix, service in targets.items():
+            if (not isinstance(prefix, str) or not prefix.startswith(('/', 'https://', 'http://'))
+                    or '*' in prefix or not isinstance(service, str) or not service.strip()):
+                raise ValueError('frontend_targets 的键必须是明确 URL 前缀，值必须是非空服务名')

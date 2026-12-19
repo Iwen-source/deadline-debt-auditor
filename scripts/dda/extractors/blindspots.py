@@ -25,9 +25,11 @@ def extract_blindspots(ctx: ScanContext) -> None:
         ps = svc.props
 
         # 1) 远程配置中心导入（Nacos / Config Server）
-        imp = ps.get("spring.config.import")
+        imports = ps.list_values("spring.config.import")
+        imp = next((value for value in imports if 'nacos:' in value.evidence.raw), None)
+        config_server = next((value for value in imports if 'configserver:' in value.evidence.raw), None)
         nacos_addr = ps.get("spring.cloud.nacos.config.server-addr")
-        if imp and "nacos:" in imp.evidence.raw:
+        if imp:
             ev = ctx.ev(imp.evidence)
             ctx.unresolved.append(
                 Unresolved(
@@ -47,6 +49,14 @@ def extract_blindspots(ctx: ScanContext) -> None:
                     svc.node_id,
                 )
             )
+        config_uri = ps.get('spring.cloud.config.uri')
+        if config_server or config_uri:
+            ev = ctx.ev((config_server or config_uri).evidence)
+            ctx.unresolved.append(Unresolved(
+                'REMOTE_CONFIG',
+                f'{svc.name}: 使用 Spring Cloud Config Server，远程生效配置需导出快照核对',
+                [ev], svc.node_id,
+            ))
 
         # 2) Sentinel 依赖提示
         if has_dep(svc.module.pom_text, "spring-cloud-starter-alibaba-sentinel") or ps.has_prefix("spring.cloud.sentinel"):

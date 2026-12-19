@@ -10,9 +10,10 @@ permissions:
 
 jobs:
   pytest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ['3.10', '3.13']
     env:
       PYTHONDONTWRITEBYTECODE: '1'
@@ -24,6 +25,29 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: 安装测试依赖
-        run: python -m pip install --cache-dir .cache/pip 'PyYAML>=6,<7' 'pytest>=8,<10'
+        run: python -m pip install --cache-dir .cache/pip -r requirements.txt 'pytest>=8,<10'
       - name: 运行单元、规则和端到端回归
         run: python -m pytest -q
+      - uses: actions/setup-node@v7
+        if: matrix.python-version == '3.13'
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: 安装独立执行对照依赖
+        if: matrix.python-version == '3.13'
+        run: npm install --prefix .dda/runtime --cache .cache/npm --ignore-scripts --no-audit --no-fund --save-exact axios@1.22.0
+      - name: CLI 报告与真实 axios 源码执行对照
+        if: matrix.python-version == '3.13'
+        run: python tests/integration/request_oracle.py .dda/runtime/node_modules/axios
+
+  shared-feign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: 真实多模块 Feign 装配与调用方配置归属
+        shell: pwsh
+        run: ./tests/integration/shared-feign/run.ps1

@@ -1,0 +1,10 @@
+spring:
+  application:
+    name: shared-contract-consumer
+  cloud:
+    openfeign:
+      client:
+        config:
+          inventory:
+            connectTimeout: 500
+            readTimeout: 1400

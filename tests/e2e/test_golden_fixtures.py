@@ -107,10 +107,12 @@ import io.github.resilience4j.retry.annotation.Retry;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.cloud.openfeign.EnableFeignClients;
 import org.springframework.stereotype.Service;
 import org.springframework.web.bind.annotation.GetMapping;
 
 @Configuration
+@EnableFeignClients(clients = ProdClient.class)
 class FeignCfg {
     @Bean
     public Retryer retryer() { return new Retryer.Default(100, 500, 3); }
@@ -320,9 +322,10 @@ const api = axios.create({ timeout: import.meta.env.VITE_TIMEOUT })
 export const upload = () => api.post('/upload', {}, { timeout: 60000 })
 """)
     r_fe = run_scan(fe_only, deterministic=True)
-    assert len(r_fe.chains) == 2
-    assert r_fe.metrics_map[r_fe.chains[0].id].edges[0].cap.lo == 4500
-    assert len(r_fe.ctx.frontend_overrides) == 1
+    assert len(r_fe.chains) == 1
+    assert r_fe.chains[0].method_class == "NON_IDEMPOTENT"
+    assert r_fe.metrics_map[r_fe.chains[0].id].edges[0].cap.lo == 60000
+    assert any(e.endpoints[0].path == '/upload' for e in r_fe.ctx.graph.edges.values())
 
     # 盲区探测
     bs = work_tmp / "blindspots"
@@ -381,9 +384,19 @@ spring:
     _write(repo, "order/src/main/java/demo/P.java", """
 package demo;
 import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.cloud.openfeign.EnableFeignClients;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.web.bind.annotation.PostMapping;
+@Configuration
+@EnableFeignClients(clients = ProdClient.class)
+class FeignRegistration {}
 @FeignClient(name = "prod")
 interface ProdClient { @PostMapping("/deduct") void deduct(); }
+class Consumer {
+    private final ProdClient client;
+    Consumer(ProdClient client) { this.client = client; }
+    void deduct() { client.deduct(); }
+}
 """)
     _write(repo, "prod/src/main/resources/application.yml", "spring:\n  application:\n    name: prod\n")
 

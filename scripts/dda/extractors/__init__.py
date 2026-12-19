@@ -123,21 +123,34 @@ def resolve_count(
 def ensure_target_node(ctx: ScanContext, target_name: str | None, url: str | None, ev: Evidence) -> str:
     """按服务名或 URL 匹配仓内服务节点；匹配不到创建 ext:<name> 外部节点。"""
     if target_name:
-        for s in ctx.services.values():
-            if s.name.lower() == target_name.lower():
-                return s.node_id
+        matches = [s for s in ctx.services.values() if s.name.lower() == target_name.lower()]
+        if len(matches) == 1:
+            return matches[0].node_id
+        if len(matches) > 1:
+            return _ambiguous_service(ctx, target_name, ev)
     if url:
         u = url if "://" in url else f"http://{url}"
         parsed = urlparse(u)
         if parsed.scheme == "lb" and parsed.hostname:
-            for s in ctx.services.values():
-                if s.name.lower() == parsed.hostname.lower():
-                    return s.node_id
+            matches = [s for s in ctx.services.values() if s.name.lower() == parsed.hostname.lower()]
+            if len(matches) == 1:
+                return matches[0].node_id
+            if len(matches) > 1:
+                return _ambiguous_service(ctx, parsed.hostname, ev)
             ext_name = parsed.hostname
         else:
-            svc = ctx.service_by_port(parsed.port)
-            if svc:
-                return svc.node_id
+            hostname = (parsed.hostname or "").lower()
+            named = [s for s in ctx.services.values() if s.name.lower() == hostname
+                     and (parsed.port is None or s.port == parsed.port)]
+            if len(named) == 1:
+                return named[0].node_id
+            if len(named) > 1:
+                return _ambiguous_service(ctx, hostname, ev)
+            # 相同端口不能证明外部域名就是仓内服务；本地端口也必须唯一。
+            if hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+                svc = ctx.service_by_port(parsed.port)
+                if svc:
+                    return svc.node_id
             ext_name = parsed.netloc or url
     else:
         ext_name = target_name or "unknown"
@@ -149,6 +162,16 @@ def ensure_target_node(ctx: ScanContext, target_name: str | None, url: str | Non
         ctx.unresolved.append(
             Unresolved("UNMATCHED", f"未在仓库内找到目标服务 {ext_name!r}，按外部节点 [0, ∞] 估算", [ev], nid)
         )
+    return nid
+
+
+def _ambiguous_service(ctx: ScanContext, name: str, ev: Evidence) -> str:
+    nid = 'ext:ambiguous-service:' + name.lower()
+    if nid not in ctx.graph.nodes:
+        ctx.graph.add_node(Node(id=nid, kind='EXT', name=name,
+            work=TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev], '服务名歧义')))
+    ctx.unresolved.append(Unresolved('AMBIGUOUS_SERVICE',
+        f'目标服务名 {name!r} 对应多个模块，未按枚举顺序选择', [ev], nid))
     return nid
 
 

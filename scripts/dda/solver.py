@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from .graph import ScanContext
 from .calculator import compute_chain, compute_node_resources
+from .analysis import chain_analysis_gaps
 from .interval import Interval
 from .model import Chain, ChainMetrics, RetryPolicy, SourceKind, TimeoutPolicy, TimeValue
 
@@ -56,9 +57,12 @@ class ChainSolveResult:
     resource_notes: list[str] = field(default_factory=list)
     runtime_verified: bool = False
     replay_user_worst_ms: dict | None = None
+    analysis_gaps: list[str] = field(default_factory=list)
 
     @property
     def status(self) -> str:
+        if self.analysis_gaps:
+            return "INSUFFICIENT_EVIDENCE"
         return "CANDIDATE" if self.feasible else "INFEASIBLE"
 
     def to_json(self) -> dict:
@@ -73,6 +77,7 @@ class ChainSolveResult:
             "runtime_verified": self.runtime_verified,
             "status": self.status,
             "replay_user_worst_ms": self.replay_user_worst_ms,
+            "analysis_gaps": list(self.analysis_gaps),
         }
 
 
@@ -121,6 +126,14 @@ def solve_for_chains(
 
     for ch in chains:
         if not ch.edges:
+            continue
+        gaps = chain_analysis_gaps(ctx, ch)
+        if gaps:
+            results.append(ChainSolveResult(
+                chain_id=ch.id, method_class=ch.method_class, slo_ms=slo_ms,
+                feasible=False, min_feasible_slo_ms=None, analysis_gaps=gaps,
+                resource_notes=["当前调用关系或预算信息不完整，不能生成可实施的精确配置。"],
+            ))
             continue
         cm = metrics_map[ch.id]
         n_edges = len(ch.edges)

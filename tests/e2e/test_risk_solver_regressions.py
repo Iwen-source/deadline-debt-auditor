@@ -26,6 +26,7 @@ import feign.Retryer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.cloud.openfeign.EnableFeignClients;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -36,7 +37,14 @@ interface ProdClient {
     @GetMapping("/query") String query(@RequestHeader("Idempotency-Key") String key);
     @PostMapping("/deduct") void deduct(HEADER);
 }
-'''.replace("RETRY", retry_body).replace("HEADER", header))
+@EnableFeignClients(clients=ProdClient.class)
+class Consumer {
+    private final ProdClient remote;
+    Consumer(ProdClient injected) { this.remote = injected; }
+    String read() { return remote.query("test-key"); }
+    void write() { remote.deduct(ARGUMENT); }
+}
+'''.replace("RETRY", retry_body).replace("HEADER", header).replace("ARGUMENT", '"test-key"' if header else ''))
     _write(base, "prod/src/main/resources/application.yml", "spring:\n  application: {name: prod}\n")
 
 
@@ -104,18 +112,20 @@ def test_dynamic_retryer_never_claims_five_attempt_upper_bound(work_tmp):
     edge = next(e for e in r.ctx.graph.edges.values() if e.kind == "FEIGN")
     assert edge.retries[0].attempts.has_inf
     assert edge.retries[0].attempts.lo == 1
-    assert all(a.suggested_attempts == 1 for s in r.solver_results for a in s.edges)
-    assert all(s.replay_user_worst_ms["hi"] <= 1000 for s in r.solver_results)
+    assert all(s.status == "INSUFFICIENT_EVIDENCE" for s in r.solver_results)
+    assert all(not s.edges and s.replay_user_worst_ms is None for s in r.solver_results)
 
 
 def test_shared_frontend_budget_advice_and_replay_agree(work_tmp):
     _write(work_tmp, "package.json", '{"name":"web","dependencies":{"axios":"1","axios-retry":"4"}}')
     _write(work_tmp, "src/api.ts", """import axios from 'axios';
 import axiosRetry from 'axios-retry';
-const api = axios.create({timeout: 1000});
-axiosRetry(api, {retries: 2});
+const api = axios.create({baseURL: 'http://127.0.0.1:9000', timeout: 1000});
+axiosRetry(api, {retries: 2, retryDelay: () => 0});
 api.get('/query');
 """)
+    _write(work_tmp, "backend/src/main/resources/application.yml",
+           "server: {port: 9000}\nspring:\n  application: {name: backend}\n")
     r = run_scan(work_tmp, slo_ms=500, deterministic=True)
     assert r.solver_results
     for solution in r.solver_results:

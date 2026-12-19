@@ -81,6 +81,13 @@ def edge_cap(edge: Edge) -> tuple[Interval, list[str], list[SourceKind]]:
 def active_retries(edge: Edge, mc: str) -> list[RetryPolicy]:
     em = edge.methods()
     active = [r for r in edge.retries if r.applies(mc, em)]
+    if edge.retry_status != "KNOWN":
+        # 与已识别策略并存：无法证明未知包装层不存在，不能丢掉已知层或当作 N=1。
+        active.append(RetryPolicy(
+            "unresolved-control-flow", Interval(1.0, INF), [Interval.unknown()],
+            False, False, None, "LOW", SourceKind.UNKNOWN, list(edge.evidence), order=0,
+            conditions=["未解析的重试控制流，次数与触发条件待核实"],
+        ))
     # order 小在外层；计算嵌套耗时时从内到外展开
     return sorted(active, key=lambda r: r.order, reverse=True)
 
