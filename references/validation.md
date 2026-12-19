@@ -14,6 +14,7 @@
 | 结论可信度 | 未知链不给精确参数，独立已知链仍可计算；配置事实不因无关未知消失 | `tests/unit/test_analysis_integrity.py`、`test_release_review.py` |
 | CLI 与 Diff | 实际报告文件、退出码、逐环境比较、解析退化、不确认虚假解决、调用身份稳定 | `tests/e2e/test_golden_fixtures.py`、`test_workflow_regressions.py`、`test_frontend_semantics.py` |
 | 原生解析器稳定性 | 独立进程解析大型 Java/JS/TS，遍历节点与行号并触发 GC；不兼容核心版本提前报错 | `tests/unit/test_native_parser_lifecycle.py` |
+| 非中文控制台 | ASCII / CP1252 管道下仍能输出 UTF-8 中文状态；独立执行对照不依赖系统区域设置 | `tests/unit/test_cli_encoding.py` |
 
 先用回归复现原来的失败，再实现修复。负例审查曾检出新解析器中的遮蔽、对象突变、循环误判、等待误判等问题，并保留了能再次检出这些行为的测试。没有把全部输入改为 UNKNOWN 作为通过条件。
 
