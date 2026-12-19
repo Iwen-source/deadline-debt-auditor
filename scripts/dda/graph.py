@@ -78,7 +78,11 @@ class ScanContext:
     degraded: bool = False
 
     def ev(self, e: Evidence) -> Evidence:
-        self.evidence.setdefault(e.id, e)
+        if e.id not in self.evidence:
+            self.evidence[e.id] = e
+            if e.file == "defaults.json" and "未核实" in e.note:
+                self.unresolved.append(Unresolved("UNVERIFIED_DEFAULT", f"{e.key}: {e.note}", [e],
+                                                  "默认值仅供核对，不构成当前依赖版本的已知上界"))
         return e
 
     def service_by_port(self, port: int | None) -> Service | None:

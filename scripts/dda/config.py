@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import re
+import math
+from copy import deepcopy
 from pathlib import Path
 
 from .loaders import HAS_YAML, load_yaml
@@ -23,7 +25,7 @@ DEFAULTS = {
         "max_depth": 10,
         "max_chains": 500,
     },
-    "idempotency_markers": ["Idempotency-Key", "Idempotent", "X-Request-Id", "requestId", "idempotencyKey", "dedupKey"],
+    "idempotency_markers": ["Idempotency-Key", "Idempotent", "idempotencyKey", "dedupKey"],
     "suppress": [],
 }
 
@@ -58,17 +60,28 @@ def _unflatten(facts) -> dict:
 
 def load_config(path: Path | None) -> tuple[dict, list[str]]:
     """返回 (合并后的配置, 警告列表)。"""
-    cfg = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v) for k, v in DEFAULTS.items()}
+    cfg = deepcopy(DEFAULTS)
     warns: list[str] = []
     if not path or not path.exists():
         return cfg, warns
     text = path.read_text(encoding="utf-8", errors="replace")
-    if HAS_YAML:
-        import yaml  # type: ignore
-        data = yaml.safe_load(text) or {}
-    else:
-        facts, _ = load_yaml(text, path.name, force_fallback=True)
-        data = _unflatten(facts)
+    # 先用统一加载器检查重复键，避免项目配置与业务配置的解析规则不同。
+    from .loaders import LoadError
+    try:
+        facts, _ = load_yaml(text, path.name)
+        if HAS_YAML:
+            import yaml  # type: ignore
+            try:
+                data = yaml.safe_load(text)
+            except yaml.YAMLError as err:
+                raise ValueError("项目配置必须是单文档、标准 YAML 映射") from err
+            data = {} if data is None else data
+        else:
+            data = _unflatten(facts)
+    except LoadError as err:
+        raise ValueError(f"项目配置无法解析: {err}") from err
+    if not isinstance(data, dict):
+        raise ValueError("项目配置顶层必须是映射")
     for k, v in data.items():
         if k == "thresholds" and isinstance(v, dict):
             cfg["thresholds"].update({kk: float(vv) if isinstance(vv, str) and re.fullmatch(r"[\d.]+", vv) else vv
@@ -77,4 +90,51 @@ def load_config(path: Path | None) -> tuple[dict, list[str]]:
             cfg[k] = v
         else:
             warns.append(f".dda.yml 未知字段: {k}")
+    _validate(cfg)
+    if "unknown_attempts_max" in (data.get("thresholds") or {}):
+        warns.append("thresholds.unknown_attempts_max 已弃用；无法确定的重试次数按 [1, ∞]，不以分析截断值冒充真实上限")
     return cfg, warns
+
+
+def _number(value, label: str, minimum: float = 0, integer: bool = False) -> float | int:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"{label} 必须是有限数值") from err
+    if isinstance(value, bool) or not math.isfinite(number) or number < minimum or (integer and not number.is_integer()):
+        raise ValueError(f"{label} 必须是 ≥ {minimum:g} 的有限{'整数' if integer else '数值'}")
+    return int(number) if integer else number
+
+
+def _validate(cfg: dict) -> None:
+    for key in ("thresholds", "env", "extra_config_map", "local_ms", "local_ops", "p99_ms"):
+        if not isinstance(cfg[key], dict):
+            raise ValueError(f"{key} 必须是映射")
+    for key in ("exclude", "idempotency_markers"):
+        if not isinstance(cfg[key], list) or any(not isinstance(v, str) for v in cfg[key]):
+            raise ValueError(f"{key} 必须是字符串列表")
+    if not isinstance(cfg["suppress"], list) or any(not isinstance(v, dict) for v in cfg["suppress"]):
+        raise ValueError("suppress 必须是映射列表")
+    for key in ("profile", "frontend_mode"):
+        if cfg[key] is not None and not isinstance(cfg[key], str):
+            raise ValueError(f"{key} 必须是字符串")
+    thresholds = cfg["thresholds"]
+    for key in ("amplification", "max_default_ms", "unknown_attempts_max", "max_depth", "max_chains"):
+        thresholds[key] = _number(thresholds[key], f"thresholds.{key}", 0 if key == "max_default_ms" else 1,
+                                  integer=key in ("max_depth", "max_chains"))
+    thresholds["margin_ratio"] = _number(thresholds["margin_ratio"], "thresholds.margin_ratio")
+    if thresholds["margin_ratio"] >= 1:
+        raise ValueError("thresholds.margin_ratio 必须小于 1")
+    for key in ("local_ms", "p99_ms"):
+        for name, value in cfg[key].items():
+            cfg[key][name] = _number(value, f"{key}.{name}")
+            if key == "p99_ms" and cfg[key][name] == 0:
+                raise ValueError(f"p99_ms.{name} 必须大于 0")
+    for service, operations in cfg["local_ops"].items():
+        if not isinstance(operations, dict):
+            raise ValueError(f"local_ops.{service} 必须是映射")
+        for name, value in operations.items():
+            operations[name] = _number(value, f"local_ops.{service}.{name}", integer=True)
+    for name, targets in cfg["extra_config_map"].items():
+        if not isinstance(targets, list) or any(not isinstance(v, str) for v in targets):
+            raise ValueError(f"extra_config_map.{name} 必须是服务名列表")

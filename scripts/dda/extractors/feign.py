@@ -88,12 +88,11 @@ def extract_feign(ctx: ScanContext) -> None:
                     if "Default" in retryer_res.value:
                         retries.append(_default_feign_retryer(ctx, [rev], SourceKind.EXPLICIT))
                     else:
-                        unk_max = float(ctx.cfg["thresholds"].get("unknown_attempts_max", 5))
                         ctx.unresolved.append(
                             Unresolved("DYNAMIC_CODE", f"自定义 Feign Retryer {retryer_res.value}", [rev])
                         )
                         retries.append(
-                            RetryPolicy("feign-retryer", Interval(1.0, unk_max, (rev.id,)), [], False, False,
+                            RetryPolicy("feign-retryer", Interval(1.0, float("inf"), (rev.id,)), [], False, False,
                                         None, "LOW", SourceKind.UNKNOWN, [rev], order=80)
                         )
                 elif retryer_res is None and bean_ret is not None:
@@ -158,6 +157,7 @@ def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str
     for m in t.members:
         if m.kind != "method":
             continue
+        method_idem_evs: list[Evidence] = []
         http_method = None
         sub_path = ""
         ev = None
@@ -173,17 +173,18 @@ def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str
                 http_method = mm.group(1) if mm else None
                 ev = ctx.ev(Evidence(jf.rel, a.line, f"{t.name}.{m.name}", a.raw))
             if any(mk in a.name.lower() for mk in markers):
-                idem_evs.append(ctx.ev(Evidence(jf.rel, a.line, f"@{a.name}", a.raw, "幂等注解")))
+                method_idem_evs.append(ctx.ev(Evidence(jf.rel, a.line, f"@{a.name}", a.raw, "候选幂等注解；服务端去重待核实")))
 
         sig_low = (m.params or "").lower()
         for mk in markers:
             if mk in sig_low:
-                idem_evs.append(ctx.ev(Evidence(jf.rel, m.line, f"{t.name}.{m.name}", m.params.strip(), f"参数含幂等标记 {mk}")))
+                method_idem_evs.append(ctx.ev(Evidence(jf.rel, m.line, f"{t.name}.{m.name}", m.params.strip(), f"参数含候选幂等标记 {mk}；服务端去重待核实")))
                 break
 
         if ev is not None or http_method is not None:
             full_path = ("/" + "/".join(p.strip("/") for p in (base_path, sub_path) if p.strip("/")))
-            eps.append(Endpoint(http_method, full_path, ev))
+            eps.append(Endpoint(http_method, full_path, ev, idempotency_evidence=method_idem_evs))
+            idem_evs.extend(method_idem_evs)
     return eps, idem_evs
 
 
@@ -197,6 +198,10 @@ def _default_feign_retryer(ctx: ScanContext, evs: list[Evidence], src: SourceKin
     ma = int(defaults.raw("feign.retryer-default.maxAttempts"))
     ev_d = ctx.ev(defaults.evidence("feign.retryer-default.maxAttempts"))
     all_evs = evs + [ev_d]
+    if defaults.table()["feign.retryer-default.maxAttempts"]["status"] != "corroborated":
+        ctx.unresolved.append(Unresolved("UNKNOWN_DEFAULT", "Feign Retryer.Default 默认次数未核实，实际次数上界未知", all_evs))
+        return RetryPolicy("feign-retryer", Interval(1, float("inf")), [], False, True,
+                           None, "LOW", SourceKind.UNKNOWN, all_evs, order=80)
     backoffs = [Interval.exact(min(p * (1.5 ** k), mp), (ev_d.id,)) for k in range(ma - 1)]
     return RetryPolicy("feign-retryer", Interval.exact(ma, tuple(e.id for e in all_evs)), backoffs,
                        False, True, None, "MEDIUM", src, all_evs, order=80)
@@ -290,9 +295,8 @@ def _parse_retryer_args(ctx: ScanContext, args: list[str], ev: Evidence) -> Retr
             bo = [Interval.exact(min(p * (1.5 ** k), mp), (ev.id,)) for k in range(n - 1)]
             return RetryPolicy("feign-retryer", Interval.exact(n, (ev.id,)), bo, False, True,
                                None, "HIGH", SourceKind.CODE_LITERAL, [ev], order=80)
-    unk_max = float(ctx.cfg["thresholds"].get("unknown_attempts_max", 5))
     ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"Retryer.Default 参数非常量: {ev.raw}", [ev]))
-    return RetryPolicy("feign-retryer", Interval(1.0, unk_max, (ev.id,)), [], False, False,
+    return RetryPolicy("feign-retryer", Interval(1.0, float("inf"), (ev.id,)), [], False, False,
                        None, "LOW", SourceKind.UNKNOWN, [ev], order=80)
 
 

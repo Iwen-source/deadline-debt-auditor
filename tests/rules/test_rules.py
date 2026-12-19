@@ -111,10 +111,10 @@ def test_retry_amplification_multi_layer_non_idempotent_and_backoff():
     assert any(f.rule == "NO_BACKOFF_JITTER" and f.severity == "MED" for f in fs)
     assert any(f.rule == "NO_BACKOFF_JITTER" and f.severity == "LOW" for f in fs)
 
-    # 补上幂等证据后 NON_IDEMPOTENT_RETRY 消失
+    # 客户端标记不能证明服务端去重，不自动放行写操作重试。
     g.edges["e2"].idempotency_evidence = [Evidence("BClient.java", 11, "Idempotency-Key", "header")]
     fs_idem = _eval(_mk_ctx(g), [ch_post])
-    assert not any(f.rule == "NON_IDEMPOTENT_RETRY" for f in fs_idem)
+    assert any(f.rule == "NON_IDEMPOTENT_RETRY" for f in fs_idem)
 
 
 def test_timelimiter_unit_cycle_bypass_and_suppress():

@@ -57,7 +57,7 @@ def build_chains(
     entries = select_entries(graph, entry_filters)
     route_filter = set(entry_filters or [])
 
-    raw_paths: list[tuple[list[str], list[str], bool]] = []  # (nodes, edges, truncated_cycle)
+    raw_paths: list[tuple[list[str], list[str], bool, bool]] = []  # 节点、边、环截断、深度截断
 
     def dfs(curr: str, nodes: list[str], edges: list[str], depth: int) -> None:
         outs = [e for e in graph.out_edges(curr) if graph.nodes[e.callee].kind != "RES"]
@@ -66,12 +66,12 @@ def build_chains(
             if filtered:
                 outs = filtered
         if not outs or depth >= max_depth:
-            raw_paths.append((list(nodes), list(edges), False))
+            raw_paths.append((list(nodes), list(edges), False, bool(outs)))
             return
         for e in outs:
             if e.callee in nodes:
                 # 环路：把回到环点的这条边加入并截断
-                raw_paths.append((nodes + [e.callee], edges + [e.id], True))
+                raw_paths.append((nodes + [e.callee], edges + [e.id], True, False))
             else:
                 dfs(e.callee, nodes + [e.callee], edges + [e.id], depth + 1)
 
@@ -85,10 +85,10 @@ def build_chains(
     seen_ids: set[str] = set()
     truncated_count = 0
 
-    for nodes, edges, is_cyc in raw_paths:
+    for nodes, edges, is_cyc, depth_cut in raw_paths:
         has_sib = any(
             graph.nodes[nid].kind == "SVC"
-            and sum(1 for e in graph.out_edges(nid) if e.kind == "FEIGN") >= 2
+            and len({(e.callee, e.client_name) for e in graph.out_edges(nid) if e.kind == "FEIGN"}) >= 2
             for nid in nodes[:-1] if nid in graph.nodes
         )
         for mc in METHOD_CLASSES:
@@ -124,6 +124,7 @@ def build_chains(
                     has_siblings=has_sib,
                     truncated_cycle=sub_cyc,
                     note=note,
+                    truncated_depth=depth_cut and len(sub_edges) == len(edges),
                 )
             )
 

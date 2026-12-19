@@ -1,16 +1,15 @@
-"""Diff 模式（见设计方案 v2 第 12 节）：基于 git archive 导出基线至 <repo>/.dda/base-<sha>（不落 C 盘）并对比链路与问题。"""
+"""Git 基线与工作区的环境、链路指标和风险对比；临时文件保留在目标仓库 .dda 内。"""
 from __future__ import annotations
 
-import shutil
 import subprocess
 import tarfile
 import io
+import tempfile
 from pathlib import Path
 
 from .model import SEVERITY_ORDER, Finding
-from .pipeline import ScanResult, run_scan
-
-RELEVANT_EXTS = (".yml", ".yaml", ".properties", ".java", ".js", ".ts", ".vue", ".xml", ".json")
+from .pipeline import ScanResult, run_scan, discover_all_profiles
+from .report import scan_status
 
 
 class DiffError(RuntimeError):
@@ -40,64 +39,74 @@ def run_diff(
     config_path: Path | None = None,
     fail_on: str = "high",
     deterministic: bool = False,
+    all_profiles: bool = False,
 ) -> tuple[dict, str, int]:
-    """返回 (diff_json, diff_markdown, exit_code)。"""
+    """比较同一环境、同一配置来源的 Git 基线与当前工作区。"""
     root = repo.resolve()
     sha = _git(root, "rev-parse", "--verify", base_ref).decode("utf-8").strip()
-    short_sha = sha[:8]
-
-    # 检查是否有相关文件变更（含未提交工作区变更）
-    changed_raw = _git(root, "diff", "--name-only", sha).decode("utf-8", "replace").splitlines()
-    untracked_raw = _git(root, "ls-files", "--others", "--exclude-standard").decode("utf-8", "replace").splitlines()
-    changed_files = sorted({f.strip() for f in (changed_raw + untracked_raw) if f.strip()})
-    relevant = [
-        f for f in changed_files
-        if f.endswith(RELEVANT_EXTS) or Path(f).name.startswith(".env") or Path(f).name == ".dda.yml"
-    ]
-    if changed_files and not relevant:
-        data = {
-            "base_ref": base_ref,
-            "base_sha": sha,
-            "relevant_changes": False,
-            "changed_files": changed_files,
-            "new_findings": [],
-            "resolved_findings": [],
-            "chain_deltas": [],
-            "exit_code": 0,
-        }
-        md = f"# 超时链 Diff 报告（基线 `{base_ref}` @ `{short_sha}`）\n\n无超时/重试相关文件变更，跳过全量对比。\n"
-        return data, md, 0
-
-    # 导出基线到 <repo>/.dda/base-<short_sha>，禁止使用系统 C 盘临时目录
+    changed_raw = _git(root, "diff", "--name-only", "-z", sha).decode("utf-8", "replace").split("\0")
+    untracked_raw = _git(root, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8", "replace").split("\0")
+    changed_files = sorted(set(filter(None, changed_raw + untracked_raw)))
     dda_dir = root / ".dda"
     dda_dir.mkdir(parents=True, exist_ok=True)
-    base_dir = dda_dir / f"base-{short_sha}"
-    if base_dir.exists():
-        shutil.rmtree(base_dir)
-    base_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        tar_bytes = _git(root, "archive", "--format=tar", sha)
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
-            tf.extractall(path=base_dir)
+    # 每次使用独立目录，避免覆盖既有文件或并发比较的基线。
+    with tempfile.TemporaryDirectory(prefix="base-", dir=dda_dir) as temporary:
+        base_dir = Path(temporary).resolve()
+        with tarfile.open(fileobj=io.BytesIO(_git(root, "archive", "--format=tar", sha)), mode="r:") as archive:
+            for member in archive.getmembers():
+                target = (base_dir / member.name).resolve()
+                if not target.is_relative_to(base_dir) or member.issym() or member.islnk():
+                    raise DiffError("Git 基线包含无法安全展开的路径或符号链接")
+            archive.extractall(path=base_dir)
 
-        base_res = run_scan(
-            base_dir, profile=profile, frontend_mode=frontend_mode, extra_configs=extra_configs,
-            entries=entries, slo_ms=slo_ms, config_path=config_path, fail_on=fail_on, deterministic=deterministic,
-        )
-    finally:
-        if base_dir.exists():
-            shutil.rmtree(base_dir, ignore_errors=True)
+        def baseline_path(path: Path) -> Path:
+            resolved = path.resolve()
+            try:
+                return base_dir / resolved.relative_to(root)
+            except ValueError:
+                return resolved
 
-    head_res = run_scan(
-        root, profile=profile, frontend_mode=frontend_mode, extra_configs=extra_configs,
-        entries=entries, slo_ms=slo_ms, config_path=config_path, fail_on=fail_on, deterministic=deterministic,
-    )
-    return _compare_results(base_ref, sha, changed_files, base_res, head_res, slo_ms, fail_on)
+        baseline_config = baseline_path(config_path) if config_path else None
+        baseline_extra = [baseline_path(p) for p in extra_configs or []]
+        if baseline_config and not baseline_config.exists():
+            raise DiffError("指定的仓库内 --config 在 Git 基线中不存在，无法完成同口径对比")
+        if any(not p.exists() for p in baseline_extra):
+            raise DiffError("指定的仓库内 --extra-config 在 Git 基线中不存在，无法完成同口径对比")
+        configured_paths = list(extra_configs or []) + ([config_path] if config_path else [])
+        shared_override = any(not p.resolve().is_relative_to(root) for p in configured_paths)
+        profiles = [profile]
+        if all_profiles:
+            profiles = sorted(set(discover_all_profiles(root, config_path, extra_configs)) |
+                              set(discover_all_profiles(base_dir, baseline_config, baseline_extra)))
+        reports = {}
+        markdown = []
+        for selected in profiles:
+            common = dict(profile=selected, frontend_mode=frontend_mode, entries=entries,
+                          slo_ms=slo_ms, fail_on=fail_on, deterministic=deterministic)
+            base_res = run_scan(base_dir, extra_configs=baseline_extra, config_path=baseline_config, **common)
+            head_res = run_scan(root, extra_configs=extra_configs, config_path=config_path, **common)
+            data, md, code = _compare_results(base_ref, sha, changed_files, base_res, head_res, slo_ms, fail_on)
+            data["profile"] = head_res.profile
+            data["shared_external_override"] = shared_override
+            if shared_override:
+                md += "\n> 仓库外配置作为同一份共享覆盖应用于基线和当前版本；没有历史外部快照对比。\n"
+            reports[selected or head_res.profile] = data
+            markdown.append(f"## 环境 {head_res.profile}\n\n{md}")
+        if not all_profiles:
+            return data, md, code
+        worst = max(item["exit_code"] for item in reports.values())
+        data = {"base_ref": base_ref, "base_sha": sha, "profiles": reports,
+                "exit_code": worst, "changed_files": changed_files}
+        md = f"# 多环境超时链 Diff 报告\n\n退出码：`{worst}`\n\n" + "\n\n".join(markdown)
+        return data, md, worst
 
 
 def _fkey(f: Finding) -> tuple:
-    return (f.rule, tuple(f.edge_ids), f.method_class)
+    # 资源、单位规则可能没有调用边；按配置字段区分，避免多个问题互相覆盖。
+    # 不使用行号或原始值，使无关换行和同一字段数值变化保持同一身份。
+    evidence_key = tuple(sorted({(e.file, e.key) for e in f.evidence}))
+    return (f.rule, tuple(f.edge_ids), f.method_class, evidence_key)
 
 
 def _compare_results(
@@ -115,6 +124,8 @@ def _compare_results(
     new_f: list[Finding] = []
     worsened_f: list[tuple[Finding, Finding]] = []
     resolved_f: list[Finding] = []
+    base_status = scan_status(base.ctx, base.chains, base.truncated_chains)
+    head_status = scan_status(head.ctx, head.chains, head.truncated_chains)
 
     for k, hf in head_f.items():
         if k not in base_f:
@@ -122,13 +133,15 @@ def _compare_results(
         elif SEVERITY_ORDER[hf.severity] > SEVERITY_ORDER[base_f[k].severity]:
             worsened_f.append((base_f[k], hf))
     for k, bf in base_f.items():
-        if k not in head_f:
+        if k not in head_f and head_status == "complete":
             resolved_f.append(bf)
 
     # 按路径签名（节点名序列 + method_class）对齐链路指标
     def sig(res: ScanResult, cid: str) -> tuple:
         ch = next(c for c in res.chains if c.id == cid)
-        return (tuple(res.ctx.graph.nodes[n].name for n in ch.nodes), ch.method_class)
+        return (tuple(res.ctx.graph.nodes[n].name for n in ch.nodes), ch.method_class,
+                tuple((res.ctx.graph.edges[e].kind, res.ctx.graph.edges[e].client_name,
+                       res.ctx.graph.edges[e].id) for e in ch.edges))
 
     base_m = {sig(base, c.id): base.metrics_map[c.id] for c in base.chains}
     head_m = {sig(head, c.id): (c, head.metrics_map[c.id]) for c in head.chains}
@@ -171,7 +184,14 @@ def _compare_results(
     elif any(SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER["MED"] for f in gated):
         exit_code = 1
 
+    if base_status != "complete" or head_status != "complete":
+        exit_code = max(1, exit_code)
+
     data = {
+        "base_scan_status": base_status,
+        "head_scan_status": head_status,
+        "base_unresolved": [u.to_json() for u in base.ctx.unresolved],
+        "head_unresolved": [u.to_json() for u in head.ctx.unresolved],
         "base_ref": base_ref,
         "base_sha": sha,
         "relevant_changes": True,
@@ -187,6 +207,8 @@ def _compare_results(
     lines = [
         f"# 超时链 Diff 报告（基线 `{base_ref}` @ `{sha[:8]}` → 当前工作区）",
         "",
+        f"- **扫描状态**: 基线 `{base_status}` → 当前 `{head_status}`；不完整扫描不确认问题已消除。",
+        "- SLO 门禁仅阻断新增或恶化的超限；既有未恶化超限仍需在全量扫描中核查。",
         f"- **退出码**: `{exit_code}` | 新增问题: `{len(new_f)}` | 恶化问题: `{len(worsened_f)}` | 已修复问题: `{len(resolved_f)}` | 指标变化链: `{len(deltas)}`",
         "",
     ]

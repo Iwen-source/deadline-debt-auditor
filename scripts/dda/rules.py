@@ -7,7 +7,7 @@ from .calculator import active_retries
 from .graph import ScanContext
 from .interval import INF, compare_exceeds
 from .model import (
-     NON_IDEMPOTENT,
+    NON_IDEMPOTENT,
     SEVERITY_ORDER,
     Chain,
     ChainMetrics,
@@ -38,7 +38,7 @@ def _prov_evidence(ctx: ScanContext, prov: tuple) -> list[Evidence]:
 
 def _edge_timeout_evidence(edge: Edge) -> list[Evidence]:
     evs: list[Evidence] = []
-    for tv in (edge.timeout.connect, edge.timeout.read, edge.timeout.total_per_attempt):
+    for tv in (edge.timeout.connect, edge.timeout.read, edge.timeout.total_per_attempt, edge.timeout.total_deadline):
         if tv:
             evs.extend(tv.evidence)
     for _, tv in edge.extra_caps:
@@ -236,8 +236,6 @@ def check_multi_layer_retry(ctx: ScanContext, chains: list[Chain], metrics_map: 
 def check_non_idempotent_retry(ctx: ScanContext, chains: list[Chain], metrics_map: dict[str, ChainMetrics]) -> list[Finding]:
     out: list[Finding] = []
     for edge in ctx.graph.edges.values():
-        if edge.idempotency_evidence:
-            continue
         # 若该边声明了明确 Endpoint 且全为幂等方法，则跳过
         if edge.endpoints:
             ep_mcs = [method_class(ep.method) for ep in edge.endpoints]
@@ -248,12 +246,19 @@ def check_non_idempotent_retry(ctx: ScanContext, chains: list[Chain], metrics_ma
             continue
         cert = "DEFINITE" if any(r.attempts.lo > 1 for r in rps) else "POSSIBLE"
         sev = "HIGH" if cert == "DEFINITE" else "MED"
-        write_eps = [ep for ep in edge.endpoints if ep.method is None or method_class(ep.method) == NON_IDEMPOTENT]
+        write_eps = [ep for ep in edge.endpoints
+                     if (ep.method is None or method_class(ep.method) == NON_IDEMPOTENT)
+                     and any((not r.endpoints or ep.label in r.endpoints)
+                             and (r.applies_to_methods is None or ep.method is None or ep.method in r.applies_to_methods)
+                             for r in rps)]
+        if edge.endpoints and not write_eps:
+            continue
         ep_desc = ", ".join(ep.label for ep in write_eps[:3]) if write_eps else "包含写请求"
         evs: list[Evidence] = []
         for ep in write_eps:
             if ep.evidence:
                 evs.append(ep.evidence)
+            evs.extend(ep.idempotency_evidence)
         for r in rps:
             evs.extend(r.evidence)
         caller = ctx.graph.nodes[edge.caller]
@@ -267,7 +272,7 @@ def check_non_idempotent_retry(ctx: ScanContext, chains: list[Chain], metrics_ma
                 method_class=NON_IDEMPOTENT,
                 message=(
                     f"{caller.name} -> {callee.name} ({ep_desc}): 非幂等写操作存在重试 "
-                    f"[{', '.join(r.mechanism for r in rps)}]，且未发现幂等键/去重证据"
+                    f"[{', '.join(r.mechanism for r in rps)}]，服务端幂等去重尚未确认（客户端标记不能证明去重生效）"
                 ),
                 evidence=list(dict.fromkeys(evs or edge.evidence)),
                 suggestion="对 POST/PATCH 写接口关闭自动重试，或先引入 Idempotency-Key + 服务端幂等去重后再开启重试。",
@@ -339,21 +344,24 @@ def check_hidden_default_timelimiter(ctx: ScanContext, chains: list[Chain], metr
     out: list[Finding] = []
     for edge in ctx.graph.edges.values():
         for lbl, tv in edge.extra_caps:
-            if lbl != "openfeign-circuitbreaker-timelimiter" or tv.source != SourceKind.FRAMEWORK_DEFAULT:
+            if lbl != "openfeign-circuitbreaker-timelimiter" or not (
+                tv.source == SourceKind.FRAMEWORK_DEFAULT or
+                any(e.key == "openfeign.circuitbreaker.timelimiter" for e in tv.evidence)
+            ):
                 continue
             read_tv = edge.timeout.read
-            if read_tv and read_tv.interval.lo > tv.interval.hi:
+            if read_tv and (tv.source == SourceKind.UNKNOWN or read_tv.interval.lo > tv.interval.hi):
                 caller = ctx.graph.nodes[edge.caller]
                 callee = ctx.graph.nodes[edge.callee]
                 out.append(
                     Finding(
                         rule="HIDDEN_DEFAULT_TIMELIMITER",
                         severity="MED",
-                        certainty="DEFINITE",
+                        certainty="POSSIBLE" if tv.source == SourceKind.UNKNOWN else "DEFINITE",
                         edge_ids=[edge.id],
                         message=(
                             f"{caller.name} -> {callee.name}: 开启了 openfeign.circuitbreaker 但未配置 TimeLimiter，"
-                            f"默认 {tv.interval.fmt()} 会截断 Feign read-timeout ({read_tv.interval.fmt()})"
+                            f"默认值/实际集成行为需核实，可能提前截断 Feign read-timeout ({read_tv.interval.fmt()})"
                         ),
                         evidence=list(dict.fromkeys(tv.evidence + read_tv.evidence)),
                         suggestion="显式配置 resilience4j.timelimiter.configs.default.timeout-duration，使其与 Feign connect+read 超时对齐。",

@@ -30,27 +30,30 @@ def test_e2e_fx_basic(work_tmp):
     metrics = {m["chain_id"]: m for m in data["metrics"]}
 
     m_idem = metrics[by_mc["IDEMPOTENT"]]
-    assert m_idem["user_worst"] == {"lo": 8000, "hi": 8000}
-    assert m_idem["amplification"] == {"lo": 6, "hi": 6}
+    assert m_idem["user_worst"] == {"lo": 8000, "hi": 10000}
+    assert m_idem["amplification"] == {"lo": 3, "hi": 6}
     gw_edge = next(e for e in m_idem["edges"] if "gw:gateway->svc:order-service" in e["edge_id"])
     prod_edge = next(e for e in m_idem["edges"] if "svc:order-service->svc:product-service" in e["edge_id"])
     assert gw_edge["zombie"] == {"lo": 1500, "hi": 1500}
-    assert prod_edge["zombie"] == {"lo": "inf", "hi": "inf"}
+    # 未配置 SQL 超时由驱动决定，不能把未核实默认值当成确定的无限耗时。
+    assert prod_edge["zombie"]["hi"] == "inf"
 
     m_non = metrics[by_mc["NON_IDEMPOTENT"]]
-    assert m_non["user_worst"] == {"lo": 4000, "hi": 4000}
-    assert m_non["amplification"] == {"lo": 3, "hi": 3}
+    # axios-retry 默认网络错误可覆盖 POST；Retry-After 未知，整体仍受前端共享预算约束。
+    assert m_non["user_worst"] == {"lo": 8000, "hi": 10000}
+    assert m_non["amplification"] == {"lo": 3, "hi": 6}
 
     f_rules = {f["rule"] for f in data["findings"]}
     for expected_rule in (
         "BUDGET_OVERFLOW",
-        "UNBOUNDED_WAIT",
         "NON_IDEMPOTENT_RETRY",
         "MULTI_LAYER_RETRY",
         "RETRY_AMPLIFICATION",
         "NO_BACKOFF_JITTER",
     ):
         assert expected_rule in f_rules
+    db_node = next(n for n in data["nodes"] if n["id"] == "res:product-service/db")
+    assert db_node["work"]["source"] == "UNKNOWN"
 
     redis_node = next(n for n in data["nodes"] if n["id"] == "res:product-service/redis")
     assert redis_node["work"]["source"] == "PLACEHOLDER_DEFAULT"
@@ -193,9 +196,10 @@ class OrderSvc {
     rules = {f.rule for f in res.findings}
     assert "INEFFECTIVE_TIMELIMITER" in rules
     assert "HIDDEN_DEFAULT_TIMELIMITER" in rules
-    # 同步 @TimeLimiter(200ms) 被忽略，而 openfeign cb 默认 TimeLimiter(1000ms) 生效截断 5300ms
+    # 同步 @TimeLimiter(200ms) 不生效；CB 的默认值未核实，不能假定一定在 1s 截断。
     cm = next(iter(res.metrics_map.values()))
-    assert cm.edges[0].cap.lo == 1000 and cm.edges[0].cap.hi == 1000
+    assert cm.edges[0].cap.lo == 0 and cm.edges[0].cap.hi == 5300
+    assert any(u.kind == "UNVERIFIED_DEFAULT" for u in res.ctx.unresolved)
 
 
 # 7. fx-legacy-ribbon（Boot 2.x + feign.client.config + ribbon + hystrix）
@@ -295,10 +299,10 @@ def test_e2e_frontend_empty_broken_and_blindspots(work_tmp):
     # 不存在目录 -> exit 3
     assert cli_main(["scan", str(work_tmp / "does-not-exist")]) == 3
 
-    # 空仓库 -> exit 0
+    # 空仓库没有有效审查范围，给警告而不是安全通过。
     empty_dir = work_tmp / "empty"
     empty_dir.mkdir()
-    assert run_scan(empty_dir, deterministic=True).exit_code == 0
+    assert run_scan(empty_dir, deterministic=True).exit_code == 1
 
     # 损坏 YAML -> PARSE_ERROR 不崩溃
     broken = work_tmp / "broken"
@@ -385,7 +389,7 @@ interface ProdClient { @PostMapping("/deduct") void deduct(); }
 
     # --all-profiles 验证
     out_all = work_tmp / "out-all"
-    assert cli_main(["scan", str(repo), "--all-profiles", "--deterministic", "--out", str(out_all)]) == 0
+    assert cli_main(["scan", str(repo), "--all-profiles", "--deterministic", "--out", str(out_all)]) == 1
     all_json = json.loads((out_all / "report.json").read_text(encoding="utf-8"))
     assert len(all_json["profile_comparison"]) == 2
 

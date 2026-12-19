@@ -223,7 +223,10 @@ def test_calculator_nested_same_edge_retries_and_solver():
     # solver: 可行与不可行
     cfg = {**DEFAULTS, "p99_ms": {"e2": 600}}
     ctx = ScanContext(root=None, cfg=cfg, versions=VersionInfo(), graph=g)  # type: ignore
-    ok_res = solve_for_chains(ctx, [ch], {"c1": cm}, slo_ms=4000)
+    # 实际本地工作 2000ms 也必须容纳，旧建议忽略它会产生僵尸工作。
+    conflict = solve_for_chains(ctx, [ch], {"c1": cm}, slo_ms=4000)
+    assert conflict[0].feasible is False
+    ok_res = solve_for_chains(ctx, [ch], {"c1": cm}, slo_ms=9000)
     assert ok_res[0].feasible is True
 
     bad_res = solve_for_chains(ctx, [ch], {"c1": cm}, slo_ms=1000)

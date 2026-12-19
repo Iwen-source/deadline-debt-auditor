@@ -17,3 +17,9 @@ tests/.tmp/
 Thumbs.db
 .idea/
 .vscode/
+
+# 本地依赖、缓存与可选集成构建
+.venv/
+.cache/
+node_modules/
+target/

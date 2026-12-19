@@ -48,6 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp = sub.add_parser("explain", help="打印单条链或单条边的完整算式推导与证据")
     p_exp.add_argument("repo", help="目标仓库根目录")
     p_exp.add_argument("--profile", default=None)
+    p_exp.add_argument("--frontend-mode", default=None)
+    p_exp.add_argument("--entry", action="append", default=None)
     p_exp.add_argument("--extra-config", action="append", default=[])
     p_exp.add_argument("--config", default=None)
     grp = p_exp.add_mutually_exclusive_group(required=True)
@@ -105,31 +107,36 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     try:
-        repo = Path(args.repo)
+        repo = Path(args.repo).resolve()
         if not repo.exists() or not repo.is_dir():
             print(f"错误: 仓库目录不存在: {repo}", file=sys.stderr)
             return 3
 
-        extra_paths = [Path(p) for p in getattr(args, "extra_config", []) or []]
+        extra_paths = [Path(p).resolve() for p in getattr(args, "extra_config", []) or []]
         for ep in extra_paths:
             if not ep.exists():
                 print(f"错误: --extra-config 路径不存在: {ep}", file=sys.stderr)
                 return 3
-        cfg_path = Path(args.config) if getattr(args, "config", None) else None
+        cfg_path = Path(args.config).resolve() if getattr(args, "config", None) else None
         if cfg_path and not cfg_path.exists():
             print(f"错误: --config 文件不存在: {cfg_path}", file=sys.stderr)
             return 3
 
-        if args.cmd == "scan":
+        if getattr(args, "slo", None) is not None and args.slo <= 0:
+            raise ValueError("--slo 必须为正整数毫秒")
+        if args.cmd in ("scan", "diff"):
             fmts = {x.strip().lower() for x in args.format.split(",") if x.strip()}
             if not fmts or not fmts.issubset({"md", "json"}):
-                print(f"错误: 非法 --format: {args.format}", file=sys.stderr)
-                return 3
+                raise ValueError(f"非法 --format: {args.format}")
+
+        if args.cmd == "scan":
             out_dir = Path(args.out) if args.out else (repo / ".dda" / "report")
 
             if args.all_profiles:
-                profs = discover_all_profiles(repo)
+                profs = discover_all_profiles(repo, cfg_path, extra_paths)
                 comparison: list[dict] = []
+                profile_reports: dict[str, dict] = {}
+                profile_markdown: list[str] = []
                 primary: ScanResult | None = None
                 worst_code = 0
                 for pf in profs:
@@ -138,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
                         entries=args.entry, slo_ms=args.slo, config_path=cfg_path, fail_on=args.fail_on,
                         deterministic=args.deterministic,
                     )
+                    profile_reports[pf] = r.json_data
+                    profile_markdown.append(f"## 环境 {pf}\n\n{r.markdown}")
                     if primary is None or r.exit_code > primary.exit_code:
                         primary = r
                     worst_code = max(worst_code, r.exit_code)
@@ -164,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
                     primary.findings, primary.solver_results, worst_code, args.deterministic,
                     primary.truncated_chains, comparison,
                 )
+                jdata["profiles"] = profile_reports
+                md += "\n\n" + "\n\n".join(profile_markdown)
                 _write_outputs(out_dir, fmts, md, jdata)
                 print(f"扫描完成（{len(profs)} profiles），报告输出至: {out_dir}，exit_code={worst_code}")
                 return worst_code
@@ -181,19 +192,18 @@ def main(argv: list[str] | None = None) -> int:
             return res.exit_code
 
         if args.cmd == "diff":
-            fmts = {x.strip().lower() for x in args.format.split(",") if x.strip()}
             out_dir = Path(args.out) if args.out else (repo / ".dda" / "report")
             jdata, md, code = run_diff(
                 repo, base_ref=args.base, profile=args.profile, frontend_mode=args.frontend_mode,
                 extra_configs=extra_paths, entries=args.entry, slo_ms=args.slo, config_path=cfg_path,
-                fail_on=args.fail_on, deterministic=args.deterministic,
+                fail_on=args.fail_on, deterministic=args.deterministic, all_profiles=args.all_profiles,
             )
             _write_outputs(out_dir, fmts, md, jdata, stem="diff")
             print(f"Diff 完成 (base={args.base})，报告输出至: {out_dir}，exit_code={code}")
             return code
 
         if args.cmd == "explain":
-            res = run_scan(repo, profile=args.profile, extra_configs=extra_paths, config_path=cfg_path)
+            res = run_scan(repo, profile=args.profile, frontend_mode=args.frontend_mode, entries=args.entry, extra_configs=extra_paths, config_path=cfg_path)
             if args.chain:
                 matches = [c for c in res.chains if c.id == args.chain or c.id.startswith(args.chain)]
                 if not matches:
@@ -220,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(json.dumps(ed.to_json(), ensure_ascii=False, indent=2))
                     print("证据明细:")
                     evs = list(ed.evidence)
-                    for tv in (ed.timeout.connect, ed.timeout.read, ed.timeout.total_per_attempt):
+                    for tv in (ed.timeout.connect, ed.timeout.read, ed.timeout.total_per_attempt, ed.timeout.total_deadline):
                         if tv:
                             evs.extend(tv.evidence)
                     for r in ed.retries:
@@ -229,6 +239,9 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  - {ev.id} @ {ev.loc}: {ev.raw} ({ev.note})")
                 return 0
 
+        return 3
+    except ValueError as e:
+        print(f"参数错误: {e}", file=sys.stderr)
         return 3
     except DiffError as e:
         print(f"Git Diff 错误: {e}", file=sys.stderr)

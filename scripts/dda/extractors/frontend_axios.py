@@ -9,7 +9,7 @@ from .. import defaults
 from ..discover import FrontendApp
 from ..graph import ScanContext
 from ..interval import Interval
-from ..javasrc import LineIndex, mask, match
+from ..javasrc import LineIndex, mask, match, split_top
 from ..loaders import load_env
 from ..model import Edge, Evidence, Node, RetryPolicy, SourceKind, TimeoutPolicy, TimeValue, Unresolved
 from . import register_extractor
@@ -23,9 +23,10 @@ def extract_frontend_axios(ctx: ScanContext) -> None:
         ctx.graph.add_node(Node(id=fe_id, kind="FE", name=app.name, module_path=app.rel))
         env_map = _load_app_env(ctx, app, mode)
 
-        instances: dict[str, dict] = {}   # varName -> {timeout_tv, base_url, ev}
-        global_timeout: TimeValue | None = None
-        retries_by_inst: dict[str, list[RetryPolicy]] = {}
+        instances: dict[tuple[str, str], dict] = {}  # 文件作用域、变量名 -> 实例
+        global_timeouts: dict[str, TimeValue] = {}
+        reset_timeouts: dict[tuple[str, str], bool | None] = {}
+        retries_by_inst: dict[tuple[str, str], list[RetryPolicy]] = {}
 
         for fp in app.src_files:
             rel = fp.relative_to(ctx.root).as_posix()
@@ -50,7 +51,9 @@ def extract_frontend_axios(ctx: ScanContext) -> None:
                 ev = ctx.ev(Evidence(rel, line, f"axios.create({vname})", obj_nc.strip()[:180]))
                 to_tv = _extract_js_timeout(ctx, obj_nc, rel, lidx, p_open + 1, consts, env_map)
                 burl, burl_src = _extract_js_baseurl(obj_nc, consts, env_map)
-                instances[vname] = {"timeout": to_tv, "base_url": burl, "base_src": burl_src, "ev": ev}
+                if (rel, vname) in instances:
+                    ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"{rel} 中 axios 变量 {vname} 重复定义，词法作用域或赋值顺序待核对", [ev]))
+                instances[(rel, vname)] = {"timeout": to_tv, "base_url": burl, "base_src": burl_src, "ev": ev}
 
             # 2) X.defaults.timeout = ... / axios.defaults.timeout = ...
             for m in re.finditer(r"\b([A-Za-z_$][\w$]*)\s*\.\s*defaults\s*\.\s*timeout\s*=\s*([^;\n]+)", nc):
@@ -59,9 +62,11 @@ def extract_frontend_axios(ctx: ScanContext) -> None:
                 ev = ctx.ev(Evidence(rel, line, f"{target}.defaults.timeout", m.group(0).strip()))
                 tv = _eval_js_timeout_expr(ctx, expr, ev, consts, env_map)
                 if target == "axios":
-                    global_timeout = tv
-                elif target in instances:
-                    instances[target]["timeout"] = tv
+                    global_timeouts[rel] = tv
+                elif (rel, target) in instances:
+                    instances[(rel, target)]["timeout"] = tv
+                else:
+                    ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"无法关联 {rel} 中的 axios 实例 {target}.defaults.timeout", [ev]))
 
             # 3) axiosRetry(inst, {...})
             for m in re.finditer(r"\baxiosRetry\s*\(\s*([A-Za-z_$][\w$]*)\s*(?:,\s*\{)?", ns):
@@ -74,7 +79,15 @@ def extract_frontend_axios(ctx: ScanContext) -> None:
                 line = lidx.line(m.start())
                 ev = ctx.ev(Evidence(rel, line, f"axiosRetry({inst_name})", f"axiosRetry({call_nc.strip()[:160]})"))
                 rp = _parse_axios_retry(ctx, call_nc, ev, consts)
-                retries_by_inst.setdefault(inst_name, []).append(rp)
+                reset = re.search(r"\bshouldResetTimeout\s*:\s*([^,}\n]+)", call_nc)
+                dynamic_options = bool(re.match(r"\s*\w+\s*,\s*[^\s{]", call_nc))
+                reset_expr = reset.group(1).strip() if reset else ("UNKNOWN" if dynamic_options else "false")
+                if reset_expr in consts:
+                    reset_expr = consts[reset_expr][0].strip()
+                reset_timeouts[(rel, inst_name)] = {"true": True, "false": False}.get(reset_expr)
+                if reset_timeouts[(rel, inst_name)] is None:
+                    ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"axios-retry shouldResetTimeout 无法求值: {reset_expr}", [ev]))
+                retries_by_inst.setdefault((rel, inst_name), []).append(rp)
 
             # 4) 自写拦截器重试：interceptors.response.use(...)
             for m in re.finditer(r"\b([A-Za-z_$][\w$]*)\s*\.\s*interceptors\s*\.\s*response\s*\.\s*use\s*\(", ns):
@@ -95,11 +108,11 @@ def extract_frontend_axios(ctx: ScanContext) -> None:
                         att = Interval.exact(n, (ev.id,))
                         src = SourceKind.CODE_LITERAL
                     else:
-                        unk_max = float(ctx.cfg["thresholds"].get("unknown_attempts_max", 5))
+                        unk_max = float("inf")
                         att = Interval(1.0, unk_max, (ev.id,))
                         src = SourceKind.UNKNOWN
                         ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"前端自定义拦截器重试次数非常量: {ev.loc}", [ev]))
-                    retries_by_inst.setdefault(inst_name, []).append(
+                    retries_by_inst.setdefault((rel, inst_name), []).append(
                         RetryPolicy("custom-interceptor", att, [], False, False, None, "LOW", src, [ev], order=10)
                     )
 
@@ -117,34 +130,50 @@ def extract_frontend_axios(ctx: ScanContext) -> None:
                         ctx.ev(Evidence(rel, line, "per-request timeout", f"timeout: {tm.group(1).strip()}"))
                     )
 
+            # 默认 axios 也保留文件作用域，避免把一个模块的拦截器归给另一个模块。
+            if (rel in global_timeouts or (rel, "axios") in retries_by_inst
+                    or re.search(r"\baxios\s*\.\s*(?:get|post|put|patch|delete|request)\s*\(", ns)):
+                ev = ctx.ev(Evidence(rel, 1, "axios default", "axios default instance"))
+                instances.setdefault((rel, "axios"), {"timeout": global_timeouts.get(rel), "base_url": None, "ev": ev})
+
+        for (rel, name), policies in retries_by_inst.items():
+            if (rel, name) not in instances:
+                ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"无法关联 {rel} 中的 axios 实例 {name}（可能为跨模块引用）", [e for rp in policies for e in rp.evidence]))
         # 若没有任何 axios.create，但项目依赖了 axios，则建一条默认 axios 边
         if not instances and "axios" in app.deps:
             pkg_ev = ctx.ev(Evidence(f"{app.rel}/package.json".lstrip("/"), 1, "axios", "axios default instance"))
-            instances["axios"] = {
-                "timeout": global_timeout or defaults.time_value("axios.timeout"),
+            instances[(app.rel, "axios")] = {
+                "timeout": defaults.time_value("axios.timeout"),
                 "base_url": None,
                 "base_src": SourceKind.UNKNOWN,
                 "ev": pkg_ev,
             }
-            for e in instances["axios"]["timeout"].evidence:
+            for e in instances[(app.rel, "axios")]["timeout"].evidence:
                 ctx.ev(e)
 
-        for vname, info in instances.items():
-            to_tv = info["timeout"] or global_timeout or defaults.time_value("axios.timeout")
+        for (rel, vname), info in instances.items():
+            to_tv = info["timeout"] or global_timeouts.get(rel) or defaults.time_value("axios.timeout")
             for e in to_tv.evidence:
                 ctx.ev(e)
             callee, kind = _match_backend(ctx, info["base_url"], info["ev"])
-            rps = list(retries_by_inst.get(vname, []))
-            if vname != "axios" and "axios" in retries_by_inst:
-                rps.extend(retries_by_inst["axios"])
+            rps = list(retries_by_inst.get((rel, vname), []))
+            reset = reset_timeouts.get((rel, vname), True)
+            if any(r.mechanism == "custom-interceptor" for r in rps) and any(r.mechanism == "axios-retry" for r in rps):
+                reset = None
+                ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"{rel}:{vname} 同时使用自定义拦截器与 axios-retry，共享预算作用域待核对", [info["ev"]]))
+            deadline = None
+            if reset is False:
+                deadline = to_tv
+            elif reset is None:
+                deadline = TimeValue(Interval.unknown(), SourceKind.UNKNOWN, to_tv.evidence, "shouldResetTimeout 未知")
             ctx.graph.add_edge(
                 Edge(
-                    id=f"{fe_id}->{callee}:{vname}",
+                    id=f"{fe_id}->{callee}:{rel}:{vname}",
                     caller=fe_id,
                     callee=callee,
                     kind=kind,
                     client_name=vname,
-                    timeout=TimeoutPolicy(total_per_attempt=to_tv, effective=True, label="timeout"),
+                    timeout=TimeoutPolicy(total_per_attempt=to_tv, total_deadline=deadline, effective=True, label="timeout"),
                     retries=rps,
                     evidence=[info["ev"]],
                 )
@@ -275,10 +304,14 @@ def _parse_axios_retry(ctx: ScanContext, call_nc: str, ev: Evidence, consts: dic
             att = Interval.exact(n, (ev.id,))
             src = SourceKind.EXPLICIT
         else:
-            unk_max = float(ctx.cfg["thresholds"].get("unknown_attempts_max", 5))
+            unk_max = float("inf")
             att = Interval(1.0, unk_max, (ev.id,))
             src = SourceKind.UNKNOWN
             ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"axios-retry retries 非常量: {rm.group(0)}", evs))
+    elif re.match(r"\s*\w+\s*,\s*[^\s{]", call_nc):
+        att = Interval(1.0, float("inf"), (ev.id,))
+        src = SourceKind.UNKNOWN
+        ctx.unresolved.append(Unresolved("DYNAMIC_CODE", "axios-retry 配置对象无法静态求值", [ev]))
     else:
         d_ev = ctx.ev(defaults.evidence("axios-retry.retries"))
         evs.append(d_ev)
@@ -288,16 +321,27 @@ def _parse_axios_retry(ctx: ScanContext, call_nc: str, ev: Evidence, consts: dic
 
     # retryCondition
     cm = re.search(r"\bretryCondition\s*:\s*([^,}\n]+)", call_nc)
-    if cm and "isNetworkOrIdempotentRequestError" not in cm.group(1):
-        methods = None
+    known_condition = cm is None or re.fullmatch(r"(?:axiosRetry\.)?isNetworkOrIdempotentRequestError", cm.group(1).strip())
+    methods = None
+    if not known_condition or re.match(r"\s*\w+\s*,\s*[^\s{]", call_nc):
         conf = "MEDIUM"
+        src = SourceKind.UNKNOWN
+        att = Interval(1.0, att.hi, att.prov)
+        ctx.unresolved.append(Unresolved("DYNAMIC_CODE", "axios-retry retryCondition 自定义或动态，无法确定何种失败会重试", [ev]))
     else:
-        methods = set(defaults.raw("axios-retry.methods"))
-        evs.append(ctx.ev(defaults.evidence("axios-retry.methods")))
+        # 默认谓词：HTTP 5xx 仅幂等方法，网络错误可能重试 POST 等写请求。
+        # 当前模型按潜在风险聚合失败类型，不能用幂等方法白名单排除写请求。
+        condition_ev = ctx.ev(Evidence(ev.file, ev.line, ev.key + ".retryCondition",
+                                      "isNetworkOrIdempotentRequestError",
+                                      "HTTP 5xx 仅重试幂等方法；网络错误可能重试任意方法（包含 POST），具体错误码仍受库判断约束"))
+        evs.append(condition_ev)
         conf = "HIGH"
 
     # retryDelay
-    dm = re.search(r"\bretryDelay\s*:\s*([^,\n]+)", call_nc)
+    args = split_top(call_nc)
+    options = args[1].strip() if len(args) > 1 else "{}"
+    delay_field = next((p for p in split_top(options[1:-1]) if re.match(r"\s*retryDelay\s*:", p)), "")
+    dm = re.match(r"\s*retryDelay\s*:\s*(.*)", delay_field, re.S)
     cnt = max(0, int(att.hi if not att.has_inf else 4) - 1)
     backoffs: list[Interval] = []
     exp = False
@@ -313,14 +357,28 @@ def _parse_axios_retry(ctx: ScanContext, call_nc: str, ev: Evidence, consts: dic
             if b_ev not in evs:
                 evs.append(b_ev)
             # retryCount 从 1 开始：2^retryCount * base，含 20% 抖动上限
-            backoffs = [Interval.exact((2 ** (k + 1)) * base * 1.2, (b_ev.id,)) for k in range(cnt)]
+            base_verified = bm is not None or defaults.table()["axios-retry.exponentialDelay.base"]["status"] == "corroborated"
+            backoffs = [Interval((2 ** (k + 1)) * base, (2 ** (k + 1)) * base * 1.2, (b_ev.id,)) if base_verified
+                        else Interval.unknown((b_ev.id,)) for k in range(cnt)]
+            if not base_verified:
+                ctx.unresolved.append(Unresolved("DYNAMIC_CODE", "axios-retry 指数退避默认基数未核实", [b_ev]))
         else:
-            num = _eval_num_js(d_expr)
+            num = 0.0 if re.fullmatch(r"\s*axiosRetry\.noDelay\s*", d_expr) else _eval_num_js(d_expr)
             if num is None:
                 fm = re.search(r"=>\s*(\d+(?:\s*\*\s*\d+)*)", d_expr)
                 num = _eval_num_js(fm.group(1)) if fm else None
             if num is not None:
                 backoffs = [Interval.exact(num, (ev.id,)) for _ in range(cnt)]
+            else:
+                backoffs = [Interval.unknown((ev.id,)) for _ in range(cnt)]
+                ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"axios-retry retryDelay 无法静态求值: {d_expr}", [ev]))
+
+    # 4.5.0 内置 delay（含默认 noDelay）还会读取服务端 Retry-After。
+    # 静态输入无法限制响应头；显式不读取头的常量回调仍可保持有限上界。
+    reads_retry_after = dm is None or bool(re.search(r"\b(?:exponentialDelay|noDelay)\b", dm.group(1)))
+    if reads_retry_after and cnt:
+        backoffs = [Interval(b.lo, float("inf"), b.prov) for b in backoffs] or [Interval.unknown((ev.id,))]
+        ctx.unresolved.append(Unresolved("DYNAMIC_CODE", "axios-retry 内置退避受服务端 Retry-After 影响，退避上界未知；共享总预算仍生效", [ev]))
 
     return RetryPolicy(
         mechanism="axios-retry",

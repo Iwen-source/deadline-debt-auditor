@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from dataclasses import dataclass, field
 
 from .graph import ScanContext
-from .model import Chain, ChainMetrics
+from .calculator import compute_chain, compute_node_resources
+from .interval import Interval
+from .model import Chain, ChainMetrics, RetryPolicy, SourceKind, TimeoutPolicy, TimeValue
 
 
 @dataclass
@@ -51,6 +54,12 @@ class ChainSolveResult:
     min_feasible_slo_ms: int | None
     edges: list[EdgeBudgetAdvice] = field(default_factory=list)
     resource_notes: list[str] = field(default_factory=list)
+    runtime_verified: bool = False
+    replay_user_worst_ms: dict | None = None
+
+    @property
+    def status(self) -> str:
+        return "CANDIDATE" if self.feasible else "INFEASIBLE"
 
     def to_json(self) -> dict:
         return {
@@ -61,6 +70,9 @@ class ChainSolveResult:
             "min_feasible_slo_ms": self.min_feasible_slo_ms,
             "edges": [e.to_json() for e in self.edges],
             "resource_notes": self.resource_notes,
+            "runtime_verified": self.runtime_verified,
+            "status": self.status,
+            "replay_user_worst_ms": self.replay_user_worst_ms,
         }
 
 
@@ -78,15 +90,18 @@ def _lookup_p99(p99_cfg: dict, edge_id: str, caller_name: str, callee_name: str)
 
 
 def _yaml_hint(edge_kind: str, client_name: str, cap_ms: int, attempts: int) -> str:
+    if cap_ms < 2:
+        return "预算不足，无法生成有效超时配置"
     if edge_kind in ("FE_GW", "FE_SVC"):
         return f"axios({client_name}): timeout: {cap_ms}（取消前端自动重试）"
     if edge_kind == "GW_SVC":
-        conn = min(500, max(100, cap_ms // 5))
-        resp = max(100, cap_ms - conn)
-        return f"gateway route({client_name}): connect-timeout={conn}, response-timeout={resp}ms"
-    conn = min(500, max(100, cap_ms // 5))
-    read = max(100, cap_ms - conn)
-    r_part = f", resilience4j max-attempts={attempts} (exponential+jitter)" if attempts > 1 else ", retries=0 (N=1)"
+        conn = min(500, max(1, cap_ms // 5))
+        resp = cap_ms - conn
+        retry_hint = "移除 Retry 过滤器" if attempts == 1 else f"Retry.retries={attempts - 1}"
+        return f"gateway route({client_name}): connect-timeout={conn}, response-timeout={resp}ms, {retry_hint}"
+    conn = min(500, max(1, cap_ms // 5))
+    read = cap_ms - conn
+    r_part = f", resilience4j max-attempts={attempts} (exponential+jitter)" if attempts > 1 else ", Retryer.NEVER_RETRY，并关闭其他重试 (N=1)"
     return f"openfeign({client_name}): connectTimeout={conn}, readTimeout={read}{r_part}"
 
 
@@ -98,6 +113,8 @@ def solve_for_chains(
     retry_layer: str = "closest",
     p99_factor: float = 1.5,
 ) -> list[ChainSolveResult]:
+    if slo_ms <= 0:
+        raise ValueError("SLO 必须为正整数毫秒")
     margin = float(ctx.cfg["thresholds"].get("margin_ratio", 0.1))
     p99_cfg = ctx.cfg.get("p99_ms") or {}
     results: list[ChainSolveResult] = []
@@ -114,7 +131,9 @@ def solve_for_chains(
         else:
             chosen_idx = -1
 
-        budget = float(slo_ms)
+        entry = ctx.graph.nodes[ch.nodes[0]]
+        entry_work = compute_node_resources(entry, ctx.graph)[0].hi if entry.kind == "SVC" else 0.0
+        budget = max(0.0, slo_ms - entry_work)
         advices: list[EdgeBudgetAdvice] = []
         res_notes: list[str] = []
         chain_feasible = True
@@ -128,9 +147,9 @@ def solve_for_chains(
             caller = ctx.graph.nodes[edge.caller]
             callee = ctx.graph.nodes[edge.callee]
 
-            cur_n = int(em.attempts.hi) if not em.attempts.has_inf else 3
-            if i == chosen_idx and ch.method_class == "IDEMPOTENT":
-                sug_n = min(max(cur_n, 2), 3) if cur_n > 1 else 2
+            cur_n = int(em.attempts.hi) if not em.attempts.has_inf else 1
+            if i == chosen_idx and ch.method_class == "IDEMPOTENT" and edge.kind not in ("FE_GW", "FE_SVC"):
+                sug_n = min(cur_n, 3)
             else:
                 sug_n = 1
 
@@ -182,28 +201,50 @@ def solve_for_chains(
                     res_notes.append(
                         f"{callee.name} 资源总最坏耗时（Hikari 等待 + SQL 语句超时 + Redis）须 ≤ {int(next_pool)}ms"
                     )
-                    callee_overhead = local_v
                 else:
                     # 中间服务既有资源又有下游调用：分 30% 给本地资源，70% 给下游
                     res_b = int(next_pool * 0.3)
                     res_notes.append(f"{callee.name} 本地资源总最坏耗时须 ≤ {res_b}ms")
-                    callee_overhead = local_v + res_b
                     next_pool = next_pool - res_b
-            else:
-                callee_overhead = local_v
 
-            plan_nb.append((sug_n, sug_b, lb, callee_overhead))
+            actual_overhead = compute_node_resources(callee, ctx.graph)[0].hi
+            plan_nb.append((sug_n, sug_b, lb, actual_overhead))
             budget = next_pool
 
-        # 若存在 p99 或不可行，自内向外反推满足所有下限的最小 SLO
+        # 用相同模型回代建议；资源与本地耗时保持现状，不以尚未落地的资源优化宣称可行。
+        replay_graph = deepcopy(ctx.graph)
+        for advice in advices:
+            edge = replay_graph.edges[advice.edge_id]
+            edge.timeout = TimeoutPolicy(total_per_attempt=TimeValue(
+                Interval.exact(advice.suggested_cap_ms), SourceKind.EXPLICIT))
+            n = advice.suggested_attempts
+            edge.retries = [RetryPolicy(
+                "budget-candidate", Interval.exact(n),
+                [Interval.exact(advice.suggested_backoff_ms / (n - 1))] * (n - 1) if n > 1 else [],
+                True, True, None, "HIGH", SourceKind.EXPLICIT,
+            )]
+        replay = compute_chain(ch, replay_graph)
+        replay_ok = (replay.user_worst.hi <= slo_ms and replay.max_zombie.hi == 0)
+        for em in replay.edges:
+            edge = replay_graph.edges[em.edge_id]
+            p99 = _lookup_p99(p99_cfg, edge.id, replay_graph.nodes[edge.caller].name,
+                              replay_graph.nodes[edge.callee].name)
+            if p99 is not None and em.cap.lo < p99 * p99_factor:
+                replay_ok = False
+        if not replay_ok:
+            chain_feasible = False
+            res_notes.append("建议回代仍有预算冲突或有效超时低于延迟下限；须核对资源、本地耗时和其他超时约束，再重新求解。")
+        # 按当前资源耗时与可用下限反推，未知/无上限资源没有有限的最小 SLO。
         min_slo: int | None = None
         if not chain_feasible or p99_cfg:
             req_inner = 0.0
             for sug_n, sug_b, lb, overhead in reversed(plan_nb):
-                need_cap = max(lb, (req_inner + overhead) / (1.0 - margin) if req_inner > 0 else lb)
+                need_cap = max(lb, (req_inner + overhead) / (1.0 - margin))
                 req_inner = sug_n * need_cap + sug_b
-            min_slo = int(math.ceil(req_inner / 50.0) * 50)
-
+            req_inner += entry_work
+            if math.isfinite(req_inner):
+                min_slo = int(math.ceil(req_inner / 50.0) * 50)
+        res_notes.append("仅为静态模型候选预算；运行时延迟、容量、取消传播及业务可用性尚未验证。")
         results.append(
             ChainSolveResult(
                 chain_id=ch.id,
@@ -213,6 +254,7 @@ def solve_for_chains(
                 min_feasible_slo_ms=min_slo,
                 edges=advices,
                 resource_notes=res_notes,
+                replay_user_worst_ms=replay.user_worst.to_json(),
             )
         )
     return results

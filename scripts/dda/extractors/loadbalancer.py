@@ -69,10 +69,13 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
                 target = ctx.graph.nodes[edge.callee].name
                 r_conn = ps.get(f"{target}.ribbon.ConnectTimeout") or ps.get("ribbon.ConnectTimeout")
                 r_read = ps.get(f"{target}.ribbon.ReadTimeout") or ps.get("ribbon.ReadTimeout")
-                # 仅当 Feign 自身落在框架默认值时，Ribbon 超时生效覆盖
-                if r_conn and edge.timeout.connect and edge.timeout.connect.source == SourceKind.FRAMEWORK_DEFAULT:
+                # 显式 Ribbon 配置可覆盖缺失的 Feign 配置；未知默认值也属于“缺失”，
+                # 但显式未解析的 Feign 占位符不能被当作缺失配置替换。
+                conn_default = edge.timeout.connect and any(e.file == "defaults.json" for e in edge.timeout.connect.evidence)
+                read_default = edge.timeout.read and any(e.file == "defaults.json" for e in edge.timeout.read.evidence)
+                if r_conn and conn_default:
                     edge.timeout.connect = resolve_time(ctx, r_conn, "int_ms")
-                if r_read and edge.timeout.read and edge.timeout.read.source == SourceKind.FRAMEWORK_DEFAULT:
+                if r_read and read_default:
                     edge.timeout.read = resolve_time(ctx, r_read, "int_ms")
 
                 same_r = ps.get(f"{target}.ribbon.MaxAutoRetries") or ps.get("ribbon.MaxAutoRetries")
@@ -84,7 +87,9 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
                     all_ops = resolve_bool(all_r, False)
                     att = s_iv.mul(n_iv)
                     evs = list(dict.fromkeys(s_evs + n_evs + ([ctx.ev(all_r.evidence)] if all_r else [])))
-                    src = SourceKind.EXPLICIT if SourceKind.EXPLICIT in (s_src, n_src) else SourceKind.FRAMEWORK_DEFAULT
+                    src = SourceKind.UNKNOWN if SourceKind.UNKNOWN in (s_src, n_src) else (
+                        SourceKind.EXPLICIT if SourceKind.EXPLICIT in (s_src, n_src) else SourceKind.FRAMEWORK_DEFAULT
+                    )
                     if att.hi > 1:
                         edge.retries.append(
                             RetryPolicy(

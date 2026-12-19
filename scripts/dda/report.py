@@ -20,13 +20,22 @@ ASSUMPTIONS = [
     "A2 read/response-timeout 视为单次尝试的响应等待上限；持续滴答字节的慢响应不在模型内。",
     "A3 服务本地 CPU 计算耗时未配置时按 0ms（可在 .dda.yml local_ms 指定）。",
     "A4 每个请求对服务关联的每个资源（DB/Redis）默认访问 1 次（可在 .dda.yml local_ops 覆盖）。",
-    "A5 服务级潜在链：服务 A 声明指向 B 的 FeignClient 即视为 A 的入口可能调用 B（保守上估）。",
-    "A6 Servlet 同步模型下，上游超时断开不会中断下游正在执行的线程（僵尸工作成立前提）。",
+    "A5 服务级候选链：FeignClient 声明仅代表潜在依赖；实际分支、串并行和接口调用关系需要核对。",
+    "A6 剩余工作估算假设取消未传播、下游继续执行；不代表所有框架或驱动都会产生同样的僵尸工作。",
     "A7 Resilience4j 默认切面顺序 Retry 在外、TimeLimiter 在内，TimeLimiter 限制单次尝试。",
 ]
 
 
-def compute_exit_code(findings: list[Finding], fail_on: str = "high") -> int:
+def scan_status(ctx: ScanContext, chains: list[Chain], truncated: int = 0) -> str:
+    """只描述静态扫描有效性，不承诺模型覆盖了真实业务。"""
+    if not chains or (not ctx.graph.edges and not any(n.kind == "RES" for n in ctx.graph.nodes.values())):
+        return "unsupported"
+    if ctx.degraded or ctx.unresolved or truncated or any(c.truncated_cycle or c.truncated_depth for c in chains):
+        return "partial"
+    return "complete"
+
+
+def compute_exit_code(findings: list[Finding], fail_on: str = "high", scan_status: str = "complete") -> int:
     active = [f for f in findings if not f.suppressed]
     fo = fail_on.lower()
     if fo != "none":
@@ -35,7 +44,7 @@ def compute_exit_code(findings: list[Finding], fail_on: str = "high") -> int:
             return 2
     if any(SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER["MED"] for f in active):
         return 1
-    return 0
+    return 0 if scan_status == "complete" else 1
 
 
 def compute_coverage(ctx: ScanContext) -> dict:
@@ -43,7 +52,8 @@ def compute_coverage(ctx: ScanContext) -> dict:
     explicit_edges = 0
     for e in edges:
         tp = e.timeout
-        tvs = [x for x in (tp.connect, tp.read, tp.total_per_attempt if tp.effective else None) if x is not None]
+        tvs = [x for x in (tp.connect, tp.read, tp.total_per_attempt if tp.effective else None,
+                          tp.total_deadline) if x is not None]
         if tvs and all(t.source in (SourceKind.EXPLICIT, SourceKind.CODE_LITERAL, SourceKind.PLACEHOLDER_DEFAULT) for t in tvs):
             explicit_edges += 1
     unknown_vals = sum(1 for u in ctx.unresolved if u.kind in ("PLACEHOLDER", "DYNAMIC_CODE"))
@@ -55,6 +65,9 @@ def compute_coverage(ctx: ScanContext) -> dict:
         "edges_explicit_timeout": explicit_edges,
         "unknown_values": unknown_vals,
         "blindspots": blindspots,
+        "parse_errors": sum(u.kind == "PARSE_ERROR" for u in ctx.unresolved),
+        "framework_defaults": sum(e.file == "defaults.json" for e in ctx.evidence.values()),
+        "unverified_defaults": sum(e.file == "defaults.json" and "未核实" in e.note for e in ctx.evidence.values()),
     }
 
 
@@ -73,12 +86,14 @@ def build_json_report(
     cov = compute_coverage(ctx)
     cov["truncated_chains"] = truncated_chains
     data: dict = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "tool_version": __version__,
         "repo": "." if deterministic else ctx.root.as_posix(),
         "profile": profile_label,
         "versions": ctx.versions.to_json(),
         "degraded": ctx.degraded,
+        "scan_status": scan_status(ctx, chains, truncated_chains),
+        "analysis_scope": "service-level-candidates",
         "coverage": cov,
         "nodes": [ctx.graph.nodes[k].to_json() for k in sorted(ctx.graph.nodes)],
         "edges": [ctx.graph.edges[k].to_json() for k in sorted(ctx.graph.edges)],
@@ -118,7 +133,13 @@ def render_markdown(
     lines: list[str] = []
     lines.append("# 超时链债务审计报告（deadline-debt-auditor）")
     lines.append("")
-    lines.append("> 静态最坏情况估算（基于假设 A1–A7），非线上实测延迟。")
+    lines.append("> 服务级候选链的静态模型估算（假设 A1–A7）。确定性指同输入可重复，不代表运行时预测准确。")
+    status = scan_status(ctx, chains, truncated_chains)
+    labels = {"complete": "已完成受支持输入的扫描，仍需核对模型假设",
+              "partial": "扫描不完整：存在未解析项、盲区、降级解析或路径截断",
+              "unsupported": "未识别有效审查范围，不能据此判定安全"}
+    lines.append(f"> **扫描状态 `{status}`**：{labels[status]}。")
+    lines.append("> 耗时是模型条件下的估算，放大倍数是潜在尝试次数；剩余工作假设取消未传播。字段已知比例不是业务覆盖率或准确率。")
     if ctx.degraded:
         lines.append("> ⚠ **降级模式**：当前环境未启用 PyYAML，使用内置行级 YAML 解析器。")
     lines.append("")
@@ -140,6 +161,8 @@ def render_markdown(
     )
     if truncated_chains:
         lines.append(f"- **路径截断**: 超过上限，已省略 `{truncated_chains}` 条次要路径")
+    lines.append(f"- **输入质量**: 解析错误 `{cov['parse_errors']}` 项 | 默认值来源 `{cov['framework_defaults']}` 项 "
+                 f"（未核实 `{cov['unverified_defaults']}` 项）")
     lines.append("")
 
     # 2. 结论摘要
@@ -167,8 +190,8 @@ def render_markdown(
             m = metrics_map[c.id]
             p_str = " → ".join(ctx.graph.nodes[n].name for n in c.nodes)
             lines.append(
-                f"  - `{c.id}` [{c.method_class}] {p_str}：用户最坏 **{m.user_worst.fmt()}**，"
-                f"放大 **{m.amplification.fmt('x')}**，最大僵尸 **{m.max_zombie.fmt()}**"
+                f"  - `{c.id}` [{c.method_class}] {p_str}：模型耗时 **{m.user_worst.fmt()}**，"
+                f"潜在放大 **{m.amplification.fmt('x')}**，取消未传播时剩余工作 **{m.max_zombie.fmt()}**"
             )
     lines.append("")
 
@@ -178,7 +201,7 @@ def render_markdown(
     if not chains:
         lines.append("_未发现任何调用链。_")
     else:
-        lines.append("| 链 ID | 方法类 | 调用路径 | 用户感知最坏 | 重试放大 | 最大僵尸时长 | 完整度 | 备注 |")
+        lines.append("| 链 ID | 方法类 | 候选路径 | 模型耗时 | 潜在重试放大 | 剩余工作估算 | 字段已知比例 | 备注 |")
         lines.append("|---|---|---|---|---|---|---|---|")
         for c in ranked:
             m = metrics_map[c.id]
@@ -188,6 +211,8 @@ def render_markdown(
                 notes.append("含兄弟调用(下界)")
             if c.truncated_cycle:
                 notes.append("环路截断")
+            if c.truncated_depth:
+                notes.append("深度截断")
             if c.note:
                 notes.append(c.note)
             lines.append(
@@ -250,8 +275,10 @@ def render_markdown(
         lines.append("## 6. SLO 预算约束求解建议")
         lines.append("")
         for sr in solver_results:
-            status = "可行" if sr.feasible else f"**不可行**（满足下限所需最小 SLO ≈ `{sr.min_feasible_slo_ms} ms`）"
-            lines.append(f"### 链 `{sr.chain_id}` [{sr.method_class}]（目标 SLO = `{sr.slo_ms} ms`）：{status}")
+            advice_status = "候选预算：通过当前模型回代，运行时可用性待验证" if sr.feasible else "**当前建议未通过模型约束或下限校验**"
+            if not sr.feasible and sr.min_feasible_slo_ms is not None:
+                advice_status += f"（当前策略和已知资源约束下，最小 SLO 估计 `{sr.min_feasible_slo_ms} ms`）"
+            lines.append(f"### 链 `{sr.chain_id}` [{sr.method_class}]（目标 SLO = `{sr.slo_ms} ms`）：{advice_status}")
             lines.append("")
             lines.append("| 边 | 当前 (cap / N / B) | 建议 (cap / N / B) | 约束不等式 | 下限校验 | 配置建议 |")
             lines.append("|---|---|---|---|---|---|")
@@ -303,7 +330,7 @@ def render_markdown(
 
 def _short_evs(edge) -> str:
     evs = []
-    for tv in (edge.timeout.connect, edge.timeout.read, edge.timeout.total_per_attempt):
+    for tv in (edge.timeout.connect, edge.timeout.read, edge.timeout.total_per_attempt, edge.timeout.total_deadline):
         if tv:
             evs.extend(tv.evidence)
     for r in edge.retries:

@@ -44,7 +44,8 @@ class Evidence:
 
     @property
     def id(self) -> str:
-        return stable_id(self.file, str(self.line), self.key)
+        # 同一行的方法注解和参数可以具有相同 key，原文仍是不同证据。
+        return stable_id(self.file, str(self.line), self.key, self.raw)
 
     @property
     def loc(self) -> str:
@@ -119,11 +120,13 @@ class TimeoutPolicy:
     effective: bool = True                       # total_per_attempt 是否生效
     ineffective_reason: str = ""
     label: str = ""                              # "connect+read" / "connect+response" / "timeout"
+    total_deadline: TimeValue | None = None      # 包含本边所有重试与退避的共享预算
 
     def to_json(self) -> dict:
         return {"connect": self.connect.to_json() if self.connect else None,
                 "read": self.read.to_json() if self.read else None,
                 "total_per_attempt": self.total_per_attempt.to_json() if self.total_per_attempt else None,
+                "total_deadline": self.total_deadline.to_json() if self.total_deadline else None,
                 "effective": self.effective, "ineffective_reason": self.ineffective_reason, "label": self.label}
 
 
@@ -132,6 +135,7 @@ class Endpoint:
     method: str | None
     path: str
     evidence: Evidence | None = None
+    idempotency_evidence: list[Evidence] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -179,7 +183,8 @@ class Edge:
     def to_json(self) -> dict:
         return {"id": self.id, "caller": self.caller, "callee": self.callee, "kind": self.kind,
                 "client_name": self.client_name,
-                "endpoints": [{"method": e.method, "path": e.path, "evidence": e.evidence.id if e.evidence else None}
+                "endpoints": [{"method": e.method, "path": e.path, "evidence": e.evidence.id if e.evidence else None,
+                               "idempotency_evidence": [ev.id for ev in e.idempotency_evidence]}
                               for e in self.endpoints],
                 "timeout": self.timeout.to_json(),
                 "extra_caps": [{"label": l, "value": v.to_json()} for l, v in self.extra_caps],
@@ -198,11 +203,12 @@ class Chain:
     has_siblings: bool = False
     truncated_cycle: bool = False
     note: str = ""
+    truncated_depth: bool = False
 
     def to_json(self) -> dict:
         return {"id": self.id, "entry": self.entry, "nodes": self.nodes, "edges": self.edges,
                 "method_class": self.method_class, "has_siblings": self.has_siblings,
-                "truncated_cycle": self.truncated_cycle, "note": self.note}
+                "truncated_cycle": self.truncated_cycle, "truncated_depth": self.truncated_depth, "note": self.note}
 
 
 @dataclass

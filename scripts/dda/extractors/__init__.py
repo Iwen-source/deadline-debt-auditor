@@ -88,25 +88,30 @@ def resolve_count(
     default_id: str | None = None,
 ) -> tuple[Interval, SourceKind, list[Evidence], str]:
     """解析重试次数并统一归一化为总尝试次数 N。"""
-    unk_max = float(ctx.cfg["thresholds"].get("unknown_attempts_max", 5))
     if res is None:
         if default_id is not None:
             ev = ctx.ev(defaults.evidence(default_id))
+            if defaults.table()[default_id]["status"] != "corroborated":
+                return Interval(1.0, float("inf"), (ev.id,)), SourceKind.UNKNOWN, [ev], "默认次数未核实，无可证明的有限上界"
             v = int(defaults.raw(default_id))
             n = v + 1 if add_initial else v
             note = f"默认={v} -> N={n}" if add_initial else f"默认 N={n}"
             return Interval.exact(n, (ev.id,)), SourceKind.FRAMEWORK_DEFAULT, [ev], note
-        return Interval(1.0, unk_max), SourceKind.UNKNOWN, [], f"次数未知，按 [1, {int(unk_max)}]"
+        return Interval(1.0, float("inf")), SourceKind.UNKNOWN, [], "次数未知，无可证明的有限上界"
 
     ev = ctx.ev(res.evidence)
     if res.source == SourceKind.UNKNOWN:
-        return Interval(1.0, unk_max, (ev.id,)), SourceKind.UNKNOWN, [ev], res.note
+        return Interval(1.0, float("inf"), (ev.id,)), SourceKind.UNKNOWN, [ev], res.note
 
     try:
         v = int(parse_value(res.value, "int_count")[0])
     except UnitError as err:
         ctx.unresolved.append(Unresolved("PARSE_ERROR", f"次数非法 {ev.key}={res.value}: {err}", [ev]))
-        return Interval(1.0, unk_max, (ev.id,)), SourceKind.UNKNOWN, [ev], str(err)
+        return Interval(1.0, float("inf"), (ev.id,)), SourceKind.UNKNOWN, [ev], str(err)
+
+    if v < 0 or (not add_initial and v == 0):
+        ctx.unresolved.append(Unresolved("PARSE_ERROR", f"次数非法 {ev.key}: 重试次数须非负，总尝试次数须为正", [ev]))
+        return Interval(1.0, float("inf"), (ev.id,)), SourceKind.UNKNOWN, [ev], "次数配置非法"
 
     n = max(1, v + 1 if add_initial else v)
     note = f"retries={v} -> N={n}" if add_initial else f"maxAttempts={v} -> N={n}"

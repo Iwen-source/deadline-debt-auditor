@@ -1,70 +1,89 @@
-# 计算模型与建模假设（references/formulas.md）
+# 计算模型与假设
 
-## 1. 为什么用自底向上嵌套模型
+## 候选链与执行作用域
 
-调用链中，前端 axios、网关、Feign、数据库并不是先后串行执行的 4 个独立阶段，而是**外层包裹内层的嵌套等待关系**。外层到达自身的单次超时上限后会主动断开连接，因此调用方单次尝试观察到的最大等待时间不会超过本层 `cap`。串行相加仅适用于**同一服务在一次请求内先后访问多个本地资源（DB、Redis）或多个兄弟下游**。
+工具按服务声明和可识别调用点建立候选链。服务 A 声明 B 的 FeignClient 只能证明潜在依赖；不同业务入口、串并行和分支仍需核对。多个下游会分别展开候选路径，不将这些路径相加来承诺完整接口耗时。
 
-## 2. 核心公式
+可识别的 Resilience4j 注解方法各自形成候选边，关联到实际识别的 Endpoint。两个独立方法各尝试 3 次，不表示一次请求会嵌套尝试 9 次。只有配置实例、没有注解等启用证据时，不向 Feign 边自动挂载重试。跨类嵌套、AOP 代理与动态装饰器尚需运行时证据。
 
-对调用边 $e = (\text{caller} \to \text{callee})$ 与方法类 $m \in \{\text{IDEMPOTENT}, \text{NON\_IDEMPOTENT}\}$：
+前端实例按文件作用域区分；无法关联的跨模块实例引用进入未解析清单。静态提取不会完整执行 JavaScript 模块或 Spring 容器。
+
+## 嵌套等待与共享预算
+
+调用层是嵌套等待关系。本模型的单次等待取已识别上限与被调方工作估算的较小值，不把前端、网关和 Feign 的超时简单串行相加。
 
 ```text
-cap(e)        = min( 本边所有生效的单次尝试上限 )
-                - Feign / Ribbon:     connect + read
-                - Gateway:            connect + response
-                - Resilience4j TL:    timeout-duration（仅异步返回类型生效）
-                - OpenFeign CB TL:    断路器开启时的 TimeLimiter（未配默认 1000ms）
-                - Hystrix:            timeoutInMilliseconds（启用时）
-                - axios:              timeout（0 表示无上限 ∞）
+cap(e)       = min(所有已识别且生效的单次上限、共享总预算)
+               Feign / Ribbon: connect + read
+               Gateway: connect + response
+               生效的 TimeLimiter / Hystrix: 对应超时
+               axios: timeout（显式 0 表示未设有限上限）
 
-attempt(e)    = cap(e)                     （当 callee 为无内部资源配置的叶服务，按 A1 慢失败取 cap）
-              = min( cap(e), W(callee) )   （其余情况）
+attempt(e)   = cap(e)                    # 无内部耗时输入的叶服务，按慢失败假设
+             = min(cap(e), W(callee))    # 其他情况
 
-Obs(e, m)     = 同一边多层重试从内向外逐层套用：
-                obs_0 = attempt(e)
-                obs_k = N_k(m) × obs_{k-1} + B_k(m)
+obs_0        = attempt(e)
+obs_k        = N_k × obs_(k-1) + B_k    # 同一候选作用域上的已应用策略，从内向外
+Obs(e)       = min(obs_final, deadline)  # 存在共享总预算时
 
-W(DB)         = hikari_connection_timeout + mybatis_statement_timeout（未设 → ∞）
-W(Redis)      = redis_command_timeout
-W(SVC)        = local_ms(SVC) + Σ_{res} ops(res) × W(res) + Obs(下一跳边, m)
+W(DB)        = hikari_wait + statement_timeout
+W(Redis)     = redis_command_timeout
+W(SVC)       = local_ms + Σ ops(resource) × W(resource) + Obs(下一跳)
 
-用户感知最坏   = Obs(入口边, m)（若无前端/网关直接从 SVC 起算，则加上入口 SVC 本地与资源耗时）
-重试放大倍数   = Π_{e ∈ path} N(e, m)
-僵尸工作时长   = max(0, W(callee) − cap(e))
-并发重复份数   = min( N(e, m), max(1, ceil( W(callee) / (cap(e) + 首轮退避) )) )
+模型耗时     = Obs(入口边)
+             # 直接从 SVC 起算时，另加入入口服务本地与资源耗时
+潜在放大     = Π N(e)
+剩余工作估算 = max(0, W(callee) − cap(e))  # 假设取消未传播
 ```
 
-## 3. 重试次数口径归一化
+axios-retry 的 `shouldResetTimeout` 默认 false，所有尝试和退避共享 timeout；true 表示每次尝试重置。共享 deadline 下，实际可执行尝试次数取决于耗时和错误条件，模型保留潜在次数区间，不声称乘积一定发生。动态 reset 设置和混合自定义拦截器会提示未解析。
 
-所有提取器统一将配置换算为**总尝试次数 $N$（含首次请求）**：
+`read/response-timeout` 按响应等待处理。持续滴答字节、DNS、多地址连接、排队及驱动内部行为未完整建模；因此该结果不能当作任意运行条件下的严格墙钟上界。
 
-| 组件 | 原始属性含义 | 换算公式 | 默认方法范围 |
-|---|---|---|---|
-| Resilience4j Retry | `max-attempts`（含首次） | `N = max-attempts` | 全部方法 |
-| Feign `Retryer.Default` | `maxAttempts`（含首次） | `N = maxAttempts` | 全部方法 |
-| Spring Cloud Gateway `Retry` | `retries`（不含首次） | `N = retries + 1` | 仅 `GET` |
-| LoadBalancer / Ribbon | 同实例 `S`、换实例 `K`（均不含首次） | `N = (1 + S) × (1 + K)` | `retry-on-all-operations=true` 时全部，否则仅 `GET` |
-| `axios-retry` | `retries`（不含首次） | `N = retries + 1` | 默认 `GET/HEAD/OPTIONS/PUT/DELETE`（幂等方法） |
+## 次数口径
 
-## 4. 区间算术（UNKNOWN 与无上限）
+总尝试次数 N 包含首次请求；以下换算仍以策略实际启用和匹配错误条件为前提。
 
-所有时长与次数用闭区间 `[lo, hi]`（`hi` 可为 `∞`）运算，禁止将未知配置当作 `0`：
+| 组件 | 配置口径 | 换算 | 方法范围 |
+| --- | --- | --- | --- |
+| Resilience4j Retry | max-attempts 含首次 | N = max-attempts | 已关联的方法 / Endpoint |
+| Feign Retryer.Default | maxAttempts 含首次 | N = maxAttempts | 按已识别客户端策略 |
+| Gateway Retry | retries 不含首次 | N = retries + 1 | 默认 GET，可显式配置 |
+| LoadBalancer / Ribbon | 同实例 S、换实例 K | N = (1+S) × (1+K) | 取决于实际实现与配置 |
+| axios-retry | retries 不含首次 | N = retries + 1 | 默认 5xx 仅覆盖幂等方法；符合条件的网络错误也可能覆盖 POST 等方法；动态条件保守处理 |
 
-- 显式字面量 / 框架默认值 `x`：`[x, x]`
-- 占位符默认值 `${X:2s}`：`[2000, 2000]`（标记 `PLACEHOLDER_DEFAULT`）
-- 无法解析的占位符或动态代码：时长 `[0, ∞]`，次数 `[1, unknown_attempts_max]`（默认 `[1, 5]`）
-- 明确无上限（如 `axios.timeout=0`、未设 SQL 语句超时）：`[∞, ∞]`（标记 `UNBOUNDED`）
+## 区间与证据
 
-规则区间比较：
-- **确定触发（DEFINITE）**：`inner.lo > cap.hi`
-- **可能触发（POSSIBLE）**：`inner.hi > cap.lo` 且不满足确定触发（严重度自动降一级）
+| 来源 | 运算区间 | 解读 |
+| --- | --- | --- |
+| 显式字面量或表中已核实默认值 x | [x, x] | 在当前输入和适用条件下使用 |
+| 占位符默认值 `${X:2s}` | [2000, 2000] | 记录 PLACEHOLDER_DEFAULT |
+| 未解析时长、未核实默认时长 | [0, ∞] | UNKNOWN，不能证明有限上限 |
+| 动态未知次数、未核实默认次数 | [1, ∞] | UNKNOWN，不使用人为上限 5 |
+| 明确不限制等待 | [∞, ∞] | UNBOUNDED，与无法解析区分 |
 
-## 5. 建模假设 A1–A7
+未核实默认值保留候选值及来源作为证据，但不作为精确事实计算。MyBatis 未显式配置语句超时时，表中记录的候选默认行为也需要结合驱动验证。
 
-- **A1** 最坏情况取“下游慢失败”：每次尝试均耗尽本层 `cap` 或被调方最坏工作时长。
-- **A2** `read/response-timeout` 视为单次尝试响应等待上限；持续滴答字节的慢速流式响应不在模型内。
-- **A3** 服务本地 CPU 计算耗时默认 `0ms`，可在 `.dda.yml` 的 `local_ms` 中配置。
-- **A4** 单次请求对每个关联资源（DB/Redis）默认访问 `1` 次，可在 `.dda.yml` 的 `local_ops` 覆盖。
-- **A5** 服务级潜在链：服务 A 声明指向 B 的 `@FeignClient` 即视为 A 的入口可能调用 B（保守上估）。
-- **A6** Servlet 同步线程模型下，上游超时断开不会自动中断下游线程（僵尸工作成立前提）。
-- **A7** Resilience4j 默认切面顺序 `Retry` 在外、`TimeLimiter` 在内，`TimeLimiter` 作用于单次尝试。
+预算比较：`inner.lo > cap.hi` 在当前模型下确定触发；否则当 `inner.hi > cap.lo` 时可能触发。确定性描述模型判断，不代表线上故障已经发生。
+
+## 扫描有效性
+
+报告 `scan_status` 与风险严重度分开：无有效候选范围为 unsupported；未解析、盲区、降级、环路或深度 / 数量截断为 partial；其余为 complete。partial / unsupported 最少返回 1，不能将没有解析到问题当作配置安全。
+
+字段已知比例仅计算已进入模型的字段；报告另列解析错误、默认值依赖和盲区数量，它们都不是业务覆盖率或准确率。
+
+## 预算求解
+
+SLO 必须为正整数毫秒。求解器优先收敛重叠重试，原本 N=1 的调用不会被自动增加重试。建议计入退避和开销、可用的 p99 下限，并使用同一计算器回代；资源与本地耗时保持现状，不能假定尚未实施的资源优化已经生效。
+
+`CANDIDATE` 表示当前模型约束下得到候选，`INFEASIBLE` 表示不能满足当前约束；JSON 保留 `feasible` 兼容字段，并提供回代耗时。无有限下限证明时不能承诺业务可行。所有结果 `runtime_verified=false`，需要实际延迟、容量和取消行为验收。
+
+## 假设 A1–A7
+
+- A1：慢失败场景，每次尝试耗尽本层 cap 或被调方模型工作时长。
+- A2：read / response 按单次响应等待；慢速流式响应不在模型内。
+- A3：未配置本地 CPU 耗时按 0ms，可用 `.dda.yml` 的 local_ms 补充。
+- A4：每种关联资源默认访问 1 次，可用 local_ops 覆盖。
+- A5：服务级候选依赖，真实入口、分支与串并行需要核对。
+- A6：剩余工作假设取消未传播、下游继续执行；各框架和驱动可能不同。
+- A7：Resilience4j 默认切面顺序 Retry 在外、TimeLimiter 在内；自定义切面及代理行为需要复核。

@@ -67,17 +67,26 @@ def _join(prefix: str, seg: str) -> str:
     return prefix + "." + seg
 
 
-def _flatten(node, prefix: str, rel: str, doc: int, out: list[RawFact]) -> None:
+def _flatten(node, prefix: str, rel: str, doc: int, out: list[RawFact], ancestors: frozenset[int] = frozenset()) -> None:
+    if id(node) in ancestors:
+        raise LoadError(f"{rel}:{node.start_mark.line + 1}: 不支持循环 YAML 别名")
+    ancestors = ancestors | {id(node)}
     if isinstance(node, yaml.MappingNode):
+        keys: set[str] = set()
         for k, v in node.value:
             if not isinstance(k, yaml.ScalarNode):
-                continue
-            _flatten(v, _join(prefix, str(k.value)), rel, doc, out)
+                raise LoadError(f"{rel}:{k.start_mark.line + 1}: 配置键必须为标量")
+            if k.value in keys:
+                raise LoadError(f"{rel}:{k.start_mark.line + 1}: 重复 YAML 键 {k.value!r}")
+            if k.tag == "tag:yaml.org,2002:merge":
+                raise LoadError(f"{rel}:{k.start_mark.line + 1}: 暂不支持 YAML 合并键，请提供展开后的配置")
+            keys.add(k.value)
+            _flatten(v, _join(prefix, str(k.value)), rel, doc, out, ancestors)
     elif isinstance(node, yaml.SequenceNode):
         if not node.value:
             out.append(RawFact(prefix, "", rel, node.start_mark.line + 1, doc))
         for i, v in enumerate(node.value):
-            _flatten(v, f"{prefix}[{i}]", rel, doc, out)
+            _flatten(v, f"{prefix}[{i}]", rel, doc, out, ancestors)
     elif isinstance(node, yaml.ScalarNode):
         val = "" if node.value in ("~", "null") and node.style is None else str(node.value)
         out.append(RawFact(prefix, val, rel, node.start_mark.line + 1, doc))
@@ -105,6 +114,7 @@ def _fallback_yaml(text: str, rel: str) -> list[RawFact]:
     docs: list[list[RawFact]] = [[]]
     stack: list[tuple[int, str]] = []
     counters: dict[str, int] = {}
+    declared: set[str] = set()
 
     def path() -> str:
         p = ""
@@ -118,8 +128,12 @@ def _fallback_yaml(text: str, rel: str) -> list[RawFact]:
             return
         key = _unquote(m.group(1))
         val = (m.group(3) or "").strip()
-        if val in ("|", ">", "|-", ">-"):
-            return
+        full_key = _join(path(), key)
+        if full_key in declared:
+            raise LoadError(f"{rel}:{lineno}: 重复 YAML 键 {key!r}")
+        declared.add(full_key)
+        if val.startswith(("{", "[", "&", "*", "!", "|", ">")) or key == "<<":
+            raise LoadError(f"{rel}:{lineno}: 简化 YAML 解析器不支持此语法，请安装 PyYAML 或提供展开后的配置")
         if val == "":
             stack.append((indent, key))
         else:
@@ -130,6 +144,7 @@ def _fallback_yaml(text: str, rel: str) -> list[RawFact]:
             docs.append([])
             stack.clear()
             counters.clear()
+            declared.clear()
             continue
         s = _strip_comment(raw)
         if not s.strip():

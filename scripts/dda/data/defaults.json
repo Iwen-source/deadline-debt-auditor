@@ -1,9 +1,9 @@
 [
   {"id": "axios.timeout", "value": 0, "unit": "ms", "status": "corroborated", "source": "https://axios-http.com/docs/req_config", "note": "0 表示不超时"},
-  {"id": "axios-retry.retries", "value": 3, "unit": "count", "status": "corroborated", "source": "https://www.npmjs.com/package/axios-retry", "note": "不含首次请求"},
-  {"id": "axios-retry.retryDelay", "value": 0, "unit": "ms", "status": "corroborated", "source": "https://www.npmjs.com/package/axios-retry", "note": "默认 noDelay"},
-  {"id": "axios-retry.methods", "value": ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"], "unit": "methods", "status": "corroborated", "source": "https://www.npmjs.com/package/axios-retry", "note": "默认 retryCondition=isNetworkOrIdempotentRequestError"},
-  {"id": "axios-retry.exponentialDelay.base", "value": 100, "unit": "ms", "status": "unverified", "source": "https://www.npmjs.com/package/axios-retry", "note": "2^n × base，另有约 20% 随机抖动（未核实）"},
+  {"id": "axios-retry.retries", "value": 3, "unit": "count", "status": "corroborated", "source": "https://www.npmjs.com/package/axios-retry", "note": "不含首次请求", "verified_versions": ["4.5.0"]},
+  {"id": "axios-retry.retryDelay", "value": 0, "unit": "ms", "status": "corroborated", "source": "https://www.npmjs.com/package/axios-retry", "note": "默认 noDelay；收到 Retry-After 时会等待服务端指定时长，静态上界未知", "verified_versions": ["4.5.0"]},
+  {"id": "axios-retry.methods", "value": ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"], "unit": "methods", "status": "corroborated", "source": "https://www.npmjs.com/package/axios-retry", "note": "仅 HTTP 5xx 重试分支的幂等方法；默认网络错误分支也可能重试 POST/PATCH", "verified_versions": ["4.5.0"]},
+  {"id": "axios-retry.exponentialDelay.base", "value": 100, "unit": "ms", "status": "corroborated", "source": "https://www.npmjs.com/package/axios-retry", "note": "4.5.0 源码核对：2^retryCount × 100，含 0–20% 抖动；另遵守 Retry-After", "verified_versions": ["4.5.0"]},
   {"id": "openfeign.retryer", "value": 1, "unit": "count", "status": "corroborated", "source": "https://docs.spring.io/spring-cloud-openfeign/reference/spring-cloud-openfeign.html", "note": "Spring Cloud OpenFeign 默认 Retryer.NEVER_RETRY"},
   {"id": "feign.options.connect", "value": 10000, "unit": "ms", "status": "unverified", "source": "feign.Request.Options 默认构造", "note": "未显式配置 connect-timeout 时"},
   {"id": "feign.options.read", "value": 60000, "unit": "ms", "status": "unverified", "source": "feign.Request.Options 默认构造", "note": "未显式配置 read-timeout 时"},

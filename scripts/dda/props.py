@@ -225,8 +225,9 @@ class LoadedFile:
     degraded: bool = False
 
 
-def read_config_file(path: Path, root: Path, force_fallback: bool = False) -> tuple[LoadedFile | None, Unresolved | None]:
-    rel = path.relative_to(root).as_posix()
+def read_config_file(path: Path, root: Path, force_fallback: bool = False, evidence_path: str | None = None) -> tuple[LoadedFile | None, Unresolved | None]:
+    path, root = path.resolve(), root.resolve()
+    rel = evidence_path or path.relative_to(root).as_posix()
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
@@ -255,7 +256,8 @@ def config_files(resource_dir: Path) -> dict[str, list[Path]]:
 
 
 def build_property_set(owner: str, resource_dir: Path, root: Path, profile: str | None,
-                       extra_files: list[Path], env: dict, force_fallback: bool = False):
+                       extra_files: list[Path], env: dict, force_fallback: bool = False,
+                       evidence_paths: dict[Path, str] | None = None):
     """返回 (PropertySet, active_profiles, loaded_files, unresolved, degraded)。"""
     unresolved: list[Unresolved] = []
     degraded = False
@@ -267,7 +269,7 @@ def build_property_set(owner: str, resource_dir: Path, root: Path, profile: str 
         nonlocal degraded
         key = str(p)
         if key not in loaded:
-            lf, err = read_config_file(p, root, force_fallback)
+            lf, err = read_config_file(p, root, force_fallback, (evidence_paths or {}).get(p.resolve()))
             if err:
                 unresolved.append(err)
             if lf is None:

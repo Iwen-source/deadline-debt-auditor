@@ -5,15 +5,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .calculator import compute_chain
-from .chains import build_chains
+from .chains import build_chains, select_entries
 from .config import load_config
 from .discover import Module, detect_versions, has_dep, walk
 from .extractors import run_all_extractors
 from .graph import ScanContext, Service
 from .interval import Interval
 from .model import Chain, ChainMetrics, Evidence, Finding, Node, SourceKind, Unresolved
-from .props import EXTS, build_property_set, list_profiles
-from .report import build_json_report, compute_exit_code, render_json, render_markdown
+from .props import EXTS, build_property_set, list_profiles, read_config_file
+from .report import build_json_report, compute_exit_code, render_json, render_markdown, scan_status
 from .rules import evaluate_rules
 from .solver import ChainSolveResult, solve_for_chains
 from .units import UnitError, parse_int
@@ -52,6 +52,7 @@ def _map_extra_files_to_service(
     extra_files: list[Path],
     root: Path,
     explicit_map: dict,
+    evidence_paths: dict[Path, str],
 ) -> tuple[list[Path], set[Path]]:
     """按第 6.8 节把外部配置（如 Nacos 本地快照）映射到具体服务。返回 (该服务匹配的文件, 所有被识别的文件)。"""
     matched: list[Path] = []
@@ -71,14 +72,12 @@ def _map_extra_files_to_service(
 
     # explicit_map: {"nacos/common.yaml": ["order-service", "product-service"]}
     for ef in extra_files:
-        try:
-            rel = ef.relative_to(root).as_posix()
-        except ValueError:
-            rel = ef.as_posix()
+        rel = evidence_paths[ef]
         hit_explicit = False
         for mk, targets in (explicit_map or {}).items():
-            if rel.endswith(mk) or ef.name == mk:
+            if rel.endswith(mk) or ef.as_posix().endswith(mk) or ef.name == mk:
                 claimed.add(ef)
+                hit_explicit = True
                 if isinstance(targets, list) and (svc_name in targets or "*" in targets):
                     matched.append(ef)
                     hit_explicit = True
@@ -111,7 +110,9 @@ def run_scan(
     force_fallback_yaml: bool = False,
 ) -> ScanResult:
     root = repo.resolve()
-    cfg_file = config_path or (root / ".dda.yml")
+    if slo_ms is not None and slo_ms <= 0:
+        raise ValueError("--slo 必须为正整数毫秒")
+    cfg_file = config_path.resolve() if config_path else (root / ".dda.yml")
     cfg, cfg_warns = load_config(cfg_file if cfg_file.exists() else None)
     if frontend_mode:
         cfg["frontend_mode"] = frontend_mode
@@ -127,7 +128,17 @@ def run_scan(
             Unresolved("UNKNOWN_VERSION", "未能从 pom.xml 识别 Spring Boot / Spring Cloud 版本，按通用别名与默认值处理")
         )
 
-    extra_files = _collect_extra_files(extra_configs or [])
+    extra_roots = [p.resolve() for p in extra_configs or []]
+    extra_files = _collect_extra_files(extra_roots)
+    evidence_paths: dict[Path, str] = {}
+    for index, extra in enumerate(extra_roots):
+        for path in _collect_extra_files([extra]):
+            try:
+                label = path.relative_to(root).as_posix()
+            except ValueError:
+                rel = path.name if extra.is_file() else path.relative_to(extra).as_posix()
+                label = f"extra-config:{index}/{rel}"
+            evidence_paths.setdefault(path, label)
     all_claimed: set[Path] = set()
     active_seen: list[str] = []
 
@@ -156,12 +167,12 @@ def run_scan(
             else (Path(mod.rel).name if mod.rel else root.name)
         )
         matched_extra, claimed = _map_extra_files_to_service(
-            svc_name, act, ps0, extra_files, root, cfg.get("extra_config_map") or {}
+            svc_name, act, ps0, extra_files, root, cfg.get("extra_config_map") or {}, evidence_paths
         )
         all_claimed |= claimed
         if matched_extra:
             ps, act, ufiles, unres, deg = build_property_set(
-                svc_name, mod.resource_dir, root, eff_profile, matched_extra, cfg.get("env") or {}, force_fallback_yaml
+                svc_name, mod.resource_dir, root, eff_profile, matched_extra, cfg.get("env") or {}, force_fallback_yaml, evidence_paths
             )
             ctx.degraded = ctx.degraded or deg
         else:
@@ -204,16 +215,21 @@ def run_scan(
 
     for ef in extra_files:
         if ef not in all_claimed:
-            try:
-                rel = ef.relative_to(root).as_posix()
-            except ValueError:
-                rel = ef.as_posix()
-            ctx.infos.append(("UNMAPPED_EXTRA_CONFIG", f"外部配置文件 {rel} 未匹配到任何服务", [Evidence(rel, 1, ef.name, rel)]))
+            rel = evidence_paths[ef]
+            ev = ctx.ev(Evidence(rel, 1, ef.name, rel))
+            message = f"外部配置文件 {rel} 未匹配到任何服务"
+            ctx.infos.append(("UNMAPPED_EXTRA_CONFIG", message, [ev]))
+            ctx.unresolved.append(Unresolved("UNMAPPED_EXTRA_CONFIG", message, [ev],
+                                              "显式提供的配置未参与计算，需核对服务名或 extra_config_map"))
 
     run_all_extractors(ctx)
     for svc in ctx.services.values():
         ctx.unresolved.extend(svc.props.unresolved)
 
+    if entries:
+        missing = [entry for entry in entries if not select_entries(ctx.graph, [entry])]
+        if missing:
+            raise ValueError(f"未找到入口: {', '.join(missing)}")
     th = cfg["thresholds"]
     chains, truncated = build_chains(
         ctx.graph,
@@ -225,8 +241,15 @@ def run_scan(
     findings = evaluate_rules(ctx, chains, metrics_map)
     solver_res = solve_for_chains(ctx, chains, metrics_map, slo_ms) if slo_ms is not None else None
 
+    # 诊断同样需要可追溯原文，不能输出指向不存在证据的 JSON 引用。
+    for record in [*ctx.unresolved, *findings]:
+        for evidence in record.evidence:
+            ctx.ev(evidence)
+    ctx.unresolved = list({(u.kind, u.message, tuple(e.id for e in u.evidence)): u
+                           for u in ctx.unresolved}.values())
+
     prof_label = eff_profile or (",".join(active_seen) if active_seen else "default")
-    exit_code = compute_exit_code(findings, fail_on)
+    exit_code = compute_exit_code(findings, fail_on, scan_status(ctx, chains, truncated))
     jdata = build_json_report(
         ctx, prof_label, chains, metrics_map, findings, solver_res, exit_code, deterministic, truncated
     )
@@ -236,12 +259,19 @@ def run_scan(
     return ScanResult(ctx, prof_label, chains, metrics_map, findings, solver_res, truncated, exit_code, jdata, md)
 
 
-def discover_all_profiles(repo: Path) -> list[str]:
+def discover_all_profiles(repo: Path, config_path: Path | None = None, extra_configs: list[Path] | None = None) -> list[str]:
     root = repo.resolve()
-    cfg_file = root / ".dda.yml"
+    cfg_file = config_path or (root / ".dda.yml")
     cfg, _ = load_config(cfg_file if cfg_file.exists() else None)
     modules, _ = walk(root, cfg.get("exclude") or [])
     profs: set[str] = {"default"}
     for m in modules:
         profs.update(list_profiles(m.resource_dir, root))
+    if cfg.get("profile"):
+        profs.update(x.strip() for x in cfg["profile"].split(",") if x.strip())
+    for extra in _collect_extra_files([p.resolve() for p in extra_configs or []]):
+        loaded, _ = read_config_file(extra, root, evidence_path=extra.name)
+        for fact in loaded.facts if loaded else []:
+            if fact.doc_profile:
+                profs.update(x.strip().lstrip("!") for x in fact.doc_profile.replace("|", ",").split(",") if x.strip())
     return sorted(profs)

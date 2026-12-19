@@ -1,69 +1,67 @@
 ---
 name: deadline-debt-auditor
-description: Audits timeout and retry budgets across a Spring Cloud + Vue call chain (axios, axios-retry, Spring Cloud Gateway, OpenFeign, Resilience4j, Spring Cloud LoadBalancer/Ribbon, HikariCP, MyBatis, Redis). Deterministically computes worst-case user latency, retry amplification, and zombie work duration with file:line evidence, and solves per-layer budgets from an end-to-end SLO. Use BEFORE modifying any timeout, retry, backoff, circuit-breaker, or TimeLimiter setting (e.g., "调大 Feign 超时", "加个重试", "接口超时了"), when investigating 504 Gateway Timeout / 雪崩 / 重试风暴 / 重复下单 / 重复扣款, or when evaluating microservice stability of a Spring Cloud repository.
+description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运行随附 Python 引擎生成带源码证据的静态预算报告，辅助排查预算冲突、潜在重试放大和写请求重试风险。适用于相关配置审查、超时故障分析和修改前后比较；结果基于服务级候选链，需要核对运行时证据。
 ---
 
-# deadline-debt-auditor（超时链债务审计）
+# 超时与重试配置审查
 
-## 何时必须触发
+用于支持范围内的配置修改审查、504 / 超时排查及项目配置盘点。先确认目标采用 Spring Cloud、axios 等受支持组件；工具输出服务级候选依赖，不能单独证明真实请求路径、线上耗时或稳定性。
 
-1. **改配置前**：准备修改任一层的超时、重试、退避、熔断或 `TimeLimiter` 配置（axios、Gateway、Feign、Resilience4j、LoadBalancer/Ribbon、Hikari、MyBatis、Redis）。
-2. **故障排查**：排查 `504 Gateway Timeout`、接口偶发超时、重试风暴打爆下游、非幂等写接口重复下单/扣款。
-3. **稳定性接手评估 / PR 门禁**：接手 Spring Cloud + Vue 微服务仓库盘点超时债务，或在修改配置后对比回归。
+## 工作流
 
-## 标准工作流（改前先算 → 确认后改 → 改后 Diff）
+1. 运行扫描，明确业务仓库、环境与入口：
 
-1. **运行全仓扫描**（脚本只读，仅写入 `--out` 目录）：
    ```bash
-   python <skill_dir>/scripts/dda.py scan <repo> --out <repo>/.dda/report
+   python <skill_dir>/scripts/dda.py scan <repo> --profile prod --out <repo>/.dda/report
    ```
-   - 指定环境：`--profile prod`；不确定环境时用 `--all-profiles` 生成多环境对比表。
-   - 有本地导出的 Nacos 快照目录：加 `--extra-config <dir>`。
-   - 需要按目标耗时反推每层预算建议：加 `--slo <毫秒>`（如 `--slo 3000`）。
 
-2. **定位目标链路与推导算式**：
-   - 先读 `<out>/report.md` 的「扫描概览与覆盖率」「结论摘要」「问题清单」。
-   - 查看单条链或单条调用边的完整公式推导与源码证据：
-     ```bash
-     python <skill_dir>/scripts/dda.py explain <repo> --chain <chain_id>
-     python <skill_dir>/scripts/dda.py explain <repo> --edge <ClientName>
-     ```
+   环境不确定时用 `--all-profiles`；本地 Nacos 等快照用 `--extra-config <文件或目录>`，支持仓库内外路径及重复指定。按目标预算讨论时加 `--slo 3000`，单位毫秒且必须大于零。
 
-3. **向用户汇报并确认修改方案**：
-   - 给出受影响链路、当前**用户感知最坏耗时**、**重试放大倍数**、**僵尸工作时长**及对应 `file:line` 证据。
-   - 按下方「修复原则」给出各层联动配比建议，**经用户确认后再修改业务配置文件**。
+2. 先读扫描状态和输入质量，再读问题与逐跳推导。核对服务、入口、环境、配置来源、未解析项及路径截断。`partial` / `unsupported` 不表示安全；显式入口未匹配是参数错误。
 
-4. **改完后运行 Diff 复核**：
+3. 查看目标候选链或客户端证据，保持扫描上下文一致：
+
    ```bash
-   python <skill_dir>/scripts/dda.py diff <repo> --base HEAD --out <repo>/.dda/report
+   python <skill_dir>/scripts/dda.py explain <repo> --profile prod --chain <chain_id>
+   python <skill_dir>/scripts/dda.py explain <repo> --profile prod --edge <ClientName>
    ```
-   将 `<out>/diff.md` 中的链路指标前后变化与消除/新增问题附在答复中作为验收证据。
 
-## 解读纪律（严禁违背）
+   扫描使用了 `--frontend-mode`、`--entry`、`--extra-config` 或 `--config` 时，explain 同样传入。
 
-- **UNKNOWN 不等于没问题**：当结果区间含「无上限」或链路完整度 `< 80%` 时，必须明确告知用户“静态配置不完整”，并列出报告第 7 节的前 5 项未解析项。
-- **区分确定与可能**：`certainty: POSSIBLE`（报告标 `[可能]`）的问题必须表述为“可能触发（取决于未解析配置）”，不得表述为确定故障。
-- **主动声明静态盲区**：若报告第 7 节检出 `RestTemplate`、`WebClient`、Java DSL 网关路由（`RouteLocatorBuilder`）、远程 Nacos 导入或 Sentinel 依赖，必须提醒用户人工核对对应盲区。
-- **服务级潜在链说明**：当前按服务级依赖建链（假设 A5），若报告提示 `含兄弟调用(下界)`，说明同一服务存在多个下游 FeignClient，单接口串行调多个下游时实际耗时可能更高。
+4. 汇报受影响候选链、配置事实、模型耗时、潜在尝试次数、剩余工作估算与 `file:line`。给出需要核对的业务证据和联动修改建议。用户只要求审查时交付建议；已授权修改时按授权范围推进，避免重复要求笼统确认。
 
-## 修复原则
+5. 修改前保留 Git 基线，修改后复核：
 
-1. **预算自顶向下收敛**：内层整体最坏耗时（`N × 单次上限 + 总退避`）应 `< 外层单次上限 × 0.9`，杜绝外层已 504 放弃而内层仍在跑的僵尸工作。
-2. **全链路重试只留一层**：默认保留离故障点最近的客户端层重试，前端与网关层自动重试设为关闭（`N = 1`）。
-3. **写操作先幂等后重试**：`POST` / `PATCH` 等非幂等接口在未实现 `Idempotency-Key` + 服务端去重前，严禁开启任何层的自动重试。
-4. **重试必带指数退避与抖动**：开启指数退避与随机抖动（jitter），禁止 `0ms` 立即重试。
-5. **消灭无上限等待**：所有出站 HTTP 调用必须显式设置 `connect` 与 `read/response` 超时；MyBatis 必须设置 `default-statement-timeout`（注意单位是**秒**）。
-6. **禁止单点盲目调大超时**：调大任意内层超时或增加重试前，必须同步核验所有上游层的剩余预算。
+   ```bash
+   python <skill_dir>/scripts/dda.py diff <repo> --base <修改前的Git引用> --all-profiles --out <repo>/.dda/report
+   ```
 
-## 退出码约定
+   读取 `diff.md` / `diff.json` 的逐环境结果；`--base HEAD` 适用于尚未提交的修改。Diff 的 SLO 门禁阻断新增或恶化的超限，既有未恶化超限仍需说明。仓库外快照是共享覆盖，不能声称完成历史快照比较。
 
-- `0`：通过（无 `≥ --fail-on` 且无 `≥ MED` 的未抑制问题）
-- `1`：警告（存在 `< --fail-on` 但 `≥ MED` 的未抑制问题）
-- `2`：阻断（存在 `≥ --fail-on` 的未抑制问题，或 `diff` 违反 `--slo`）
-- `3`：工具错误（路径不存在、参数非法或内部异常）
+scan / explain 读取业务源码和配置；scan 写报告到 `--out`，diff 还会在目标 `.dda` 内创建并清理独立基线临时目录。
 
-## 参考手册
+## 结果表达
 
-- 嵌套计算模型、区间算术与假设 A1–A7：[references/formulas.md](references/formulas.md)
-- 12 条判定规则、误报边界与修复配置示例：[references/rules.md](references/rules.md)
-- 框架默认值表与核实状态说明：[references/defaults.md](references/defaults.md)
+- `complete` 只表示已完成受支持输入的静态扫描；`partial` 表示未解析、盲区、降级或截断；`unsupported` 表示没有有效审查范围。后两种状态至少返回 1。
+- 将显式配置、已记录默认值、未核实默认值和推断关联分开表述。`DEFINITE` 仍以模型和输入为前提；`POSSIBLE` 应写为可能触发。
+- UNKNOWN 时长使用 `[0, ∞]`，动态未知次数使用 `[1, ∞]`；显式无上限与无法确定上限是不同事实。列出影响当前结论的未解析项，不能把未知当作零。
+- 字段已知比例不是业务覆盖率或预测准确率。服务级候选链、兄弟调用、默认本地耗时与资源访问次数均需核对。
+- 请求头或参数中的 `Idempotency-Key` 等只是方法级候选线索，不能证明服务端去重；普通追踪 ID 更不能作为保证。写请求重试需核查唯一约束、去重持久性及并发行为。
+- axios-retry 默认共享生命周期 timeout，`shouldResetTimeout=true` 才按重置预算处理；次数乘积是潜在配置放大，不保证实际全部执行。默认 5xx 分支仅重试幂等方法，但符合条件的网络错误也可能重试 POST，不能仅凭默认幂等方法列表排除写操作风险。
+- Resilience4j 只有实例配置不代表调用启用；独立注解方法是不同候选作用域，不能将它们乘成嵌套重试。AOP 自调用、跨类嵌套与动态装饰器保留运行时核查。
+- “剩余工作”估算以取消未传播为前提。RestTemplate、WebClient、Java DSL 路由、远程配置等盲区应明确交代。
+- 求解结果 `CANDIDATE` 是经过同模型回代的候选预算；`INFEASIBLE` 表示当前约束不满足。`runtime_verified=false`，不能宣称可用性或 SLO 已在线上验证。
+
+## 修改建议
+
+优先减少重复重试，再配平外层等待与内层整体预算，预留开销。默认不为原本关闭重试的调用增加重试；保留一层、有限次数、退避与抖动通常有助于控制负载，但策略仍取决于业务幂等、错误类型和容量。长任务、流式请求与离线处理要单独核对。
+
+明确配置超时和单位；MyBatis `default-statement-timeout` 使用秒。调整任一内层等待或重试前，核对所有相关上游预算，并用实际延迟分布、负载和取消行为验证建议。
+
+## 退出码与参考
+
+`0` 为受支持范围扫描完整且未触发相应风险门禁；`1` 为警告或扫描不完整；`2` 为风险达阻断阈值，或 Diff 新增 / 恶化的 SLO 超限；`3` 为参数、路径或执行错误。`--fail-on none` 不消除扫描不完整的警告。
+
+- [模型、区间与假设](references/formulas.md)
+- [规则与配置示例](references/rules.md)
+- [默认值及核实状态](references/defaults.md)

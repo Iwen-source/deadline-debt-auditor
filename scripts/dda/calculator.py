@@ -17,9 +17,10 @@ def _backoff_sum(rp: RetryPolicy, attempts: Interval) -> Interval:
         if not rp.backoff_ms:
             return Interval.ZERO
         acc = Interval.ZERO
-        for i in range(cnt):
-            b = rp.backoff_ms[min(i, len(rp.backoff_ms) - 1)]
+        for b in rp.backoff_ms[:cnt]:
             acc = acc + b
+        if cnt > len(rp.backoff_ms):
+            acc = acc + rp.backoff_ms[-1].mul(Interval.exact(cnt - len(rp.backoff_ms)))
         return acc
 
     lo_b = sum_for(attempts.lo)
@@ -52,6 +53,11 @@ def edge_cap(edge: Edge) -> tuple[Interval, list[str], list[SourceKind]]:
             sources.append(tp.total_per_attempt.source)
         else:
             notes.append(f"忽略不生效的 TimeLimiter({tp.total_per_attempt.interval.fmt()}): {tp.ineffective_reason}")
+
+    # 共享预算也约束任意一次尝试，但不能在下一次尝试时重新获得。
+    if tp.total_deadline is not None:
+        caps.append(("共享总预算", tp.total_deadline.interval))
+        sources.append(tp.total_deadline.source)
 
     for lbl, tv in edge.extra_caps:
         caps.append((lbl, tv.interval))
@@ -170,6 +176,14 @@ def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
                 obs = n_iv.mul(obs) + b_iv
                 total_attempts = total_attempts.mul(n_iv)
 
+        if edge.timeout.total_deadline is not None:
+            deadline = edge.timeout.total_deadline.interval
+            obs = obs.min(deadline)
+            if total_attempts.hi > 1:
+                # 最大配置次数可能在共享预算耗尽前无法全部执行。
+                total_attempts = Interval(1.0, total_attempts.hi, total_attempts.prov)
+            cap_notes.append(f"所有重试及退避共享 {deadline.fmt()}，N 为潜在次数上界")
+
         zombie = callee_w.zombie_over(cap)
         if total_attempts.hi <= 1:
             conc = Interval.ONE
@@ -208,7 +222,7 @@ def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
                 user_worst = obs
 
     edge_metrics = list(reversed(edge_metrics_rev))
-    trace.append(f"用户感知最坏 = {user_worst.fmt()}, 放大倍数 = {amp.fmt('x')}, 最大僵尸时长 = {max_zombie.fmt()}")
+    trace.append(f"模型耗时上界 = {user_worst.fmt()}, 潜在尝试放大 = {amp.fmt('x')}, 取消未传播时剩余工作 = {max_zombie.fmt()}")
     return ChainMetrics(chain.id, user_worst, amp, edge_metrics, max_zombie, _completeness(leaf_sources), trace)
 
 

@@ -33,6 +33,9 @@ def time_value(did: str) -> TimeValue:
     d = table()[did]
     ev = evidence(did)
     v = d["value"]
+    if d["status"] != "corroborated":
+        return TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev],
+                         f"候选默认值 {v!r} 未核实，不能据此证明有限上限")
     if v is None or (did == "axios.timeout" and v == 0):
         return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "框架默认无上限")
     return TimeValue(Interval.exact(v, (ev.id,)), SourceKind.FRAMEWORK_DEFAULT, [ev], ev.note)

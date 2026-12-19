@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from copy import deepcopy
 
 from .. import defaults
 from ..graph import ScanContext, Service
 from ..interval import Interval
 from ..javasrc import JavaFile, Member, ann, literal
-from ..model import Edge, Evidence, RetryPolicy, SourceKind, TimeValue, Unresolved
+from ..model import Edge, Evidence, RetryPolicy, SourceKind, TimeValue, Unresolved, stable_id
 from ..units import UnitError, parse_duration
 from . import register_extractor, resolve_bool, resolve_count, resolve_time
 
@@ -19,12 +21,18 @@ def extract_resilience4j(ctx: ScanContext) -> None:
     for svc in ctx.services.values():
         retry_map = _build_retry_policies(ctx, svc)
         tl_map = _build_timelimiters(ctx, svc)
+        clients = [e for e in ctx.graph.out_edges(svc.node_id) if e.kind == "FEIGN"]
+        names = Counter(e.client_name for e in clients)
         feign_edges = {
             e.client_name: e
-            for e in ctx.graph.out_edges(svc.node_id)
-            if e.kind == "FEIGN"
+            for e in clients if names[e.client_name] == 1
         }
+        for name, count in names.items():
+            if count > 1:
+                ctx.unresolved.append(Unresolved("BLINDSPOT", f"{svc.name} 存在多个同名 FeignClient {name}，包名与字段类型无法唯一关联，保留原始边",
+                                                 [ev for e in clients if e.client_name == name for ev in e.evidence]))
 
+        covered: dict[str, set[str]] = {}
         for jf in svc.java(ctx.root):
             consts = _file_string_consts(jf)
             for t in jf.types():
@@ -43,7 +51,30 @@ def extract_resilience4j(ctx: ScanContext) -> None:
                     if not ra and not ta:
                         continue
 
+                    # 本类自调用不会再次经过 Spring 代理，跨类嵌套目前无法证明。
+                    body = jf.body_text(m, "ns")
+                    for helper in methods_by_name.values():
+                        if helper.name != m.name and (ann(helper, "Retry") or ann(helper, "TimeLimiter")) and re.search(
+                            rf"(?<![\w.])(?:this\s*\.\s*)?{re.escape(helper.name)}\s*\(", body
+                        ):
+                            ev = ctx.ev(Evidence(jf.rel, m.line, f"{t.name}.{m.name}", helper.name))
+                            ctx.unresolved.append(Unresolved("BLINDSPOT", f"{t.name}#{m.name} 自调用带切面注解的方法 {helper.name}，代理与嵌套作用域需运行时核对", [ev]))
+
                     called_clients = _find_called_feign_clients(jf, m, fields, feign_edges, methods_by_name)
+                    # 每个入口方法是独立候选作用域；只有同一作用域上的策略才可能嵌套。
+                    scoped = {}
+                    for base_edge, labels in called_clients.values():
+                        edge = deepcopy(base_edge)
+                        signature = stable_id(re.sub(r"\s+", "", m.params))
+                        edge.id = f"{base_edge.id}@{jf.rel}:{t.name}.{m.name}:{signature}"
+                        if labels:
+                            edge.endpoints = [ep for ep in edge.endpoints if ep.label in labels]
+                            covered.setdefault(base_edge.id, set()).update(labels)
+                        else:
+                            ctx.unresolved.append(Unresolved("UNMATCHED", f"{t.name}#{m.name} 的 Feign Endpoint 无法精确关联", base_edge.evidence))
+                        ctx.graph.add_edge(edge)
+                        scoped[edge.id] = (edge, labels)
+                    called_clients = scoped
 
                     if ra:
                         ev = ctx.ev(Evidence(jf.rel, ra.line, f"@Retry({t.name}.{m.name})", ra.raw))
@@ -96,15 +127,15 @@ def extract_resilience4j(ctx: ScanContext) -> None:
                                 edge.timeout.total_per_attempt = tv
                                 edge.timeout.effective = True
 
-        # 若未通过注解挂载，但 instances.<clientName / calleeName> 与某条 Feign 边同名，按配置挂载（常见于 Feign 集成）
+        # 已单独展开的 Endpoint 从无作用域边移除，未加注解的方法仍保留原始策略。
         for edge in feign_edges.values():
-            if any(r.mechanism == "resilience4j" for r in edge.retries):
+            labels = covered.get(edge.id, set())
+            if not labels:
                 continue
-            callee_svc = ctx.graph.nodes[edge.callee].name
-            for cand in (edge.client_name, callee_svc):
-                if cand in retry_map and svc.props.has_prefix(f"resilience4j.retry.instances.{cand}"):
-                    edge.retries.append(retry_map[cand])
-                    break
+            edge.endpoints = [ep for ep in edge.endpoints if ep.label not in labels]
+            if not edge.endpoints:
+                ctx.graph.edges.pop(edge.id, None)
+        # 实例配置仅定义策略，不能单凭名字相同推断已在调用中启用。
 
 
 def _lookup_r4j_prop(ps, kind: str, inst_or_cfg: str, is_instance: bool, prop: str):
@@ -150,6 +181,19 @@ def _build_retry_policies(ctx: ScanContext, svc: Service) -> dict[str, RetryPoli
         jfac = float(jfac_res.value) if (jfac_res and _is_float(jfac_res.value)) else float(
             defaults.raw("resilience4j.retry.randomized-wait-factor")
         )
+        unknown_factor = False
+        for enabled, explicit, default_id in (
+            (exp, mult_res, "resilience4j.retry.exponential-backoff-multiplier"),
+            (jit, jfac_res, "resilience4j.retry.randomized-wait-factor"),
+        ):
+            if enabled and explicit is None:
+                evs.append(ctx.ev(defaults.evidence(default_id)))
+                if defaults.table()[default_id]["status"] != "corroborated":
+                    unknown_factor = True
+                    ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"Resilience4j 默认倍率未核实: {default_id}", [evs[-1]]))
+            elif enabled and not _is_float(explicit.value):
+                unknown_factor = True
+                ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"Resilience4j 退避倍率无法求值: {explicit.value}", [explicit.evidence]))
         maxw = float("inf")
         if maxw_res:
             try:
@@ -162,7 +206,7 @@ def _build_retry_policies(ctx: ScanContext, svc: Service) -> dict[str, RetryPoli
         for k in range(cnt):
             base = wd_tv.interval
             factor = (mult ** k if exp else 1.0) * (1.0 + jfac if jit else 1.0)
-            b = base.mul(Interval.exact(factor))
+            b = Interval.unknown() if unknown_factor else base.mul(Interval.exact(factor))
             if maxw < float("inf"):
                 b = b.min(Interval.exact(maxw * (1.0 + jfac if jit else 1.0)))
             backoffs.append(b)
