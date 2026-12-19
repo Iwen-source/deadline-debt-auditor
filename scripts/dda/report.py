@@ -1,0 +1,312 @@
+"""报告生成（Markdown + JSON）与退出码判定（见设计方案 v2 第 11 节）。"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+
+from . import __version__
+from .graph import ScanContext
+from .model import (
+    SEVERITY_ORDER,
+    Chain,
+    ChainMetrics,
+    Finding,
+    SourceKind,
+)
+from .solver import ChainSolveResult
+
+ASSUMPTIONS = [
+    "A1 最坏情况取“下游慢失败”：每次尝试均耗尽本层单次超时上限或被调方最坏工作时长。",
+    "A2 read/response-timeout 视为单次尝试的响应等待上限；持续滴答字节的慢响应不在模型内。",
+    "A3 服务本地 CPU 计算耗时未配置时按 0ms（可在 .dda.yml local_ms 指定）。",
+    "A4 每个请求对服务关联的每个资源（DB/Redis）默认访问 1 次（可在 .dda.yml local_ops 覆盖）。",
+    "A5 服务级潜在链：服务 A 声明指向 B 的 FeignClient 即视为 A 的入口可能调用 B（保守上估）。",
+    "A6 Servlet 同步模型下，上游超时断开不会中断下游正在执行的线程（僵尸工作成立前提）。",
+    "A7 Resilience4j 默认切面顺序 Retry 在外、TimeLimiter 在内，TimeLimiter 限制单次尝试。",
+]
+
+
+def compute_exit_code(findings: list[Finding], fail_on: str = "high") -> int:
+    active = [f for f in findings if not f.suppressed]
+    fo = fail_on.lower()
+    if fo != "none":
+        target = SEVERITY_ORDER[fo.upper()]
+        if any(SEVERITY_ORDER[f.severity] >= target for f in active):
+            return 2
+    if any(SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER["MED"] for f in active):
+        return 1
+    return 0
+
+
+def compute_coverage(ctx: ScanContext) -> dict:
+    edges = list(ctx.graph.edges.values())
+    explicit_edges = 0
+    for e in edges:
+        tp = e.timeout
+        tvs = [x for x in (tp.connect, tp.read, tp.total_per_attempt if tp.effective else None) if x is not None]
+        if tvs and all(t.source in (SourceKind.EXPLICIT, SourceKind.CODE_LITERAL, SourceKind.PLACEHOLDER_DEFAULT) for t in tvs):
+            explicit_edges += 1
+    unknown_vals = sum(1 for u in ctx.unresolved if u.kind in ("PLACEHOLDER", "DYNAMIC_CODE"))
+    blindspots = sum(1 for u in ctx.unresolved if u.kind in ("BLINDSPOT", "REMOTE_CONFIG"))
+    return {
+        "services": len(ctx.services),
+        "frontends": len(ctx.fronts),
+        "edges": len(edges),
+        "edges_explicit_timeout": explicit_edges,
+        "unknown_values": unknown_vals,
+        "blindspots": blindspots,
+    }
+
+
+def build_json_report(
+    ctx: ScanContext,
+    profile_label: str,
+    chains: list[Chain],
+    metrics_map: dict[str, ChainMetrics],
+    findings: list[Finding],
+    solver_results: list[ChainSolveResult] | None,
+    exit_code: int,
+    deterministic: bool = False,
+    truncated_chains: int = 0,
+    profile_comparison: list[dict] | None = None,
+) -> dict:
+    cov = compute_coverage(ctx)
+    cov["truncated_chains"] = truncated_chains
+    data: dict = {
+        "schema_version": "1.0",
+        "tool_version": __version__,
+        "repo": "." if deterministic else ctx.root.as_posix(),
+        "profile": profile_label,
+        "versions": ctx.versions.to_json(),
+        "degraded": ctx.degraded,
+        "coverage": cov,
+        "nodes": [ctx.graph.nodes[k].to_json() for k in sorted(ctx.graph.nodes)],
+        "edges": [ctx.graph.edges[k].to_json() for k in sorted(ctx.graph.edges)],
+        "chains": [c.to_json() for c in sorted(chains, key=lambda x: x.id)],
+        "metrics": [metrics_map[c.id].to_json() for c in sorted(chains, key=lambda x: x.id)],
+        "findings": [f.to_json() for f in findings],
+        "unresolved": [u.to_json() for u in ctx.unresolved],
+        "evidence": [ctx.evidence[k].to_json() for k in sorted(ctx.evidence)],
+        "assumptions": list(ASSUMPTIONS),
+        "solver": [s.to_json() for s in solver_results] if solver_results is not None else None,
+        "exit_code": exit_code,
+    }
+    if profile_comparison is not None:
+        data["profile_comparison"] = profile_comparison
+    if not deterministic:
+        data["generated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    return data
+
+
+def render_json(data: dict) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=False) + "\n"
+
+
+def render_markdown(
+    ctx: ScanContext,
+    profile_label: str,
+    chains: list[Chain],
+    metrics_map: dict[str, ChainMetrics],
+    findings: list[Finding],
+    solver_results: list[ChainSolveResult] | None,
+    exit_code: int,
+    deterministic: bool = False,
+    truncated_chains: int = 0,
+    profile_comparison: list[dict] | None = None,
+) -> str:
+    cov = compute_coverage(ctx)
+    lines: list[str] = []
+    lines.append("# 超时链债务审计报告（deadline-debt-auditor）")
+    lines.append("")
+    lines.append("> 静态最坏情况估算（基于假设 A1–A7），非线上实测延迟。")
+    if ctx.degraded:
+        lines.append("> ⚠ **降级模式**：当前环境未启用 PyYAML，使用内置行级 YAML 解析器。")
+    lines.append("")
+
+    # 1. 头部元数据与覆盖率
+    ver_s = (
+        f"Spring Boot `{ctx.versions.spring_boot or 'UNKNOWN'}` / "
+        f"Spring Cloud `{ctx.versions.spring_cloud or 'UNKNOWN'}`"
+    )
+    if ctx.versions.spring_cloud_alibaba:
+        ver_s += f" / Alibaba `{ctx.versions.spring_cloud_alibaba}`"
+    lines.append("## 1. 扫描概览与覆盖率")
+    lines.append("")
+    lines.append(f"- **Profile**: `{profile_label}` | **退出码**: `{exit_code}`")
+    lines.append(f"- **检测到框架版本**: {ver_s}")
+    lines.append(
+        f"- **覆盖率**: 服务 `{cov['services']}` 个 | 前端 `{cov['frontends']}` 个 | 调用边 `{cov['edges']}` 条 "
+        f"（显式超时 `{cov['edges_explicit_timeout']}/{cov['edges']}`）| 未解析值 `{cov['unknown_values']}` 项 | 盲区 `{cov['blindspots']}` 项"
+    )
+    if truncated_chains:
+        lines.append(f"- **路径截断**: 超过上限，已省略 `{truncated_chains}` 条次要路径")
+    lines.append("")
+
+    # 2. 结论摘要
+    active_f = [f for f in findings if not f.suppressed]
+    sup_f = [f for f in findings if f.suppressed]
+    cnt = {k: sum(1 for f in active_f if f.severity == k) for k in ("HIGH", "MED", "LOW", "INFO")}
+    lines.append("## 2. 结论摘要")
+    lines.append("")
+    lines.append(
+        f"- **发现问题**: HIGH `{cnt['HIGH']}` | MED `{cnt['MED']}` | LOW `{cnt['LOW']}` | INFO `{cnt['INFO']}`"
+        + (f"（另已抑制 `{len(sup_f)}` 项）" if sup_f else "")
+    )
+
+    def _rank_key(c: Chain):
+        m = metrics_map[c.id]
+        uw = 1e12 if m.user_worst.has_inf else m.user_worst.hi
+        am = 1e9 if m.amplification.has_inf else m.amplification.hi
+        zm = 1e12 if m.max_zombie.has_inf else m.max_zombie.hi
+        return (-uw, -am, -zm, c.id)
+
+    ranked = sorted(chains, key=_rank_key)
+    if ranked:
+        lines.append("- **Top 风险链路**:")
+        for c in ranked[:5]:
+            m = metrics_map[c.id]
+            p_str = " → ".join(ctx.graph.nodes[n].name for n in c.nodes)
+            lines.append(
+                f"  - `{c.id}` [{c.method_class}] {p_str}：用户最坏 **{m.user_worst.fmt()}**，"
+                f"放大 **{m.amplification.fmt('x')}**，最大僵尸 **{m.max_zombie.fmt()}**"
+            )
+    lines.append("")
+
+    # 3. 链路总览表
+    lines.append("## 3. 调用链总览")
+    lines.append("")
+    if not chains:
+        lines.append("_未发现任何调用链。_")
+    else:
+        lines.append("| 链 ID | 方法类 | 调用路径 | 用户感知最坏 | 重试放大 | 最大僵尸时长 | 完整度 | 备注 |")
+        lines.append("|---|---|---|---|---|---|---|---|")
+        for c in ranked:
+            m = metrics_map[c.id]
+            p_str = " → ".join(ctx.graph.nodes[n].name for n in c.nodes)
+            notes = []
+            if c.has_siblings:
+                notes.append("含兄弟调用(下界)")
+            if c.truncated_cycle:
+                notes.append("环路截断")
+            if c.note:
+                notes.append(c.note)
+            lines.append(
+                f"| `{c.id}` | `{c.method_class}` | {p_str} | {m.user_worst.fmt()} | "
+                f"{m.amplification.fmt('x')} | {m.max_zombie.fmt()} | {int(m.completeness * 100)}% | {'; '.join(notes)} |"
+            )
+    lines.append("")
+
+    # 4. 链路逐跳详情与算式
+    if ranked:
+        lines.append("## 4. 链路逐跳详情与推导过程")
+        lines.append("")
+        for c in ranked[:10]:
+            m = metrics_map[c.id]
+            p_str = " → ".join(ctx.graph.nodes[n].name for n in c.nodes)
+            lines.append(f"### 链 `{c.id}` [{c.method_class}]：{p_str}")
+            lines.append("")
+            if m.edges:
+                lines.append("| 跳 (Caller → Callee) | 单次上限 cap | 尝试 N | 退避 B | 调用方观察 Obs | 被调方工作 W | 僵尸时长 Z | 并发重复 C | 证据 |")
+                lines.append("|---|---|---|---|---|---|---|---|---|")
+                for em in m.edges:
+                    ed = ctx.graph.edges[em.edge_id]
+                    caller = ctx.graph.nodes[ed.caller].name
+                    callee = ctx.graph.nodes[ed.callee].name
+                    evs = _short_evs(ed)
+                    lines.append(
+                        f"| {caller} → {callee} (`{ed.client_name}`) | {em.cap.fmt()} | {em.attempts.fmt('')} | "
+                        f"{em.backoff_total.fmt()} | {em.observed.fmt()} | {em.callee_work.fmt()} | "
+                        f"{em.zombie.fmt()} | {em.concurrent_dup.fmt('')} | {evs} |"
+                    )
+                lines.append("")
+            lines.append("```text")
+            for tline in m.formula_trace:
+                lines.append(tline)
+            lines.append("```")
+            lines.append("")
+
+    # 5. 问题清单
+    lines.append("## 5. 问题清单（Findings）")
+    lines.append("")
+    if not active_f:
+        lines.append("_未发现未抑制的问题。_")
+    else:
+        for f in active_f:
+            cert_tag = " [可能]" if f.certainty == "POSSIBLE" else ""
+            ev_locs = ", ".join(dict.fromkeys(e.loc for e in f.evidence if e.file)) or "无文件位置"
+            lines.append(f"- **[{f.severity}] `{f.rule}`{cert_tag}**：{f.message}")
+            lines.append(f"  - 证据：`{ev_locs}`" + (f" | 关联链：{', '.join(f'`{c}`' for c in f.chain_ids[:6])}" if f.chain_ids else ""))
+            if f.suggestion:
+                lines.append(f"  - 建议：{f.suggestion}")
+    if sup_f:
+        lines.append("")
+        lines.append("### 已抑制项（Suppressed）")
+        for f in sup_f:
+            lines.append(f"- ~~[{f.severity}] `{f.rule}`：{f.message}~~ — 理由：{f.suppress_reason}")
+    lines.append("")
+
+    # 6. SLO 预算建议
+    if solver_results is not None:
+        lines.append("## 6. SLO 预算约束求解建议")
+        lines.append("")
+        for sr in solver_results:
+            status = "可行" if sr.feasible else f"**不可行**（满足下限所需最小 SLO ≈ `{sr.min_feasible_slo_ms} ms`）"
+            lines.append(f"### 链 `{sr.chain_id}` [{sr.method_class}]（目标 SLO = `{sr.slo_ms} ms`）：{status}")
+            lines.append("")
+            lines.append("| 边 | 当前 (cap / N / B) | 建议 (cap / N / B) | 约束不等式 | 下限校验 | 配置建议 |")
+            lines.append("|---|---|---|---|---|---|")
+            for ad in sr.edges:
+                lines.append(
+                    f"| {ad.caller} → {ad.callee} | {ad.current_cap_ms} / {ad.current_attempts} / {ad.current_backoff_ms} | "
+                    f"**{ad.suggested_cap_ms} ms** / **{ad.suggested_attempts}** / {ad.suggested_backoff_ms} ms | "
+                    f"`{ad.inequality}` | {ad.lower_bound_check} | `{ad.yaml_hint}` |"
+                )
+            for rn in sr.resource_notes:
+                lines.append(f"- 资源约束：{rn}")
+            lines.append("")
+
+    # 7. 未解析项与盲区
+    lines.append("## 7. 未解析项与静态盲区")
+    lines.append("")
+    if not ctx.unresolved and not ctx.frontend_overrides:
+        lines.append("_无未解析项或探测到的盲区。_")
+    else:
+        for u in ctx.unresolved:
+            locs = ", ".join(e.loc for e in u.evidence if e.file)
+            loc_s = f" (`{locs}`)" if locs else ""
+            lines.append(f"- **[{u.kind}]** {u.message}{loc_s}")
+        for ov in ctx.frontend_overrides:
+            lines.append(f"- **[FRONTEND_OVERRIDE]** 前端单次请求覆盖了 timeout：`{ov.raw}` (`{ov.loc}`)")
+    lines.append("")
+
+    # 多 profile 对比表
+    if profile_comparison:
+        lines.append("## 8. 多 Profile 关键指标对比")
+        lines.append("")
+        lines.append("| Profile | HIGH | MED | LOW | 最大用户最坏耗时 | 最大放大倍数 | 退出码 |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for row in profile_comparison:
+            lines.append(
+                f"| `{row['profile']}` | {row['high']} | {row['med']} | {row['low']} | "
+                f"{row['max_user_worst']} | {row['max_amp']} | `{row['exit_code']}` |"
+            )
+        lines.append("")
+
+    # 假设
+    lines.append("## 附录：建模假设")
+    lines.append("")
+    for a in ASSUMPTIONS:
+        lines.append(f"- {a}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _short_evs(edge) -> str:
+    evs = []
+    for tv in (edge.timeout.connect, edge.timeout.read, edge.timeout.total_per_attempt):
+        if tv:
+            evs.extend(tv.evidence)
+    for r in edge.retries:
+        evs.extend(r.evidence)
+    locs = list(dict.fromkeys(e.loc for e in evs if e.file))
+    return ", ".join(f"`{x}`" for x in locs[:3]) or "-"

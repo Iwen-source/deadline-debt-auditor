@@ -1,0 +1,342 @@
+"""配置解析层：relaxed binding 归一化、占位符、profile 合并 → PropertySet。"""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .loaders import LoadError, RawFact, load_properties, load_yaml
+from .model import Evidence, SourceKind, Unresolved
+
+
+# ---------------- binding ----------------
+def split_key(key: str) -> list[str]:
+    segs: list[str] = []
+    buf = ""
+    depth = 0
+    for ch in key:
+        if ch == "[" and depth == 0:
+            if buf:
+                segs.append(buf)
+            buf = "["
+            depth = 1
+        elif ch == "]" and depth == 1:
+            segs.append(buf + "]")
+            buf = ""
+            depth = 0
+        elif ch == "." and depth == 0:
+            if buf:
+                segs.append(buf)
+            buf = ""
+        else:
+            buf += ch
+    if buf:
+        segs.append(buf)
+    return segs
+
+
+def norm_seg(seg: str) -> str:
+    if seg.startswith("[") and seg.endswith("]"):
+        inner = seg[1:-1]
+        return inner if not inner.isdigit() else seg
+    return seg.lower().replace("-", "").replace("_", "")
+
+
+def norm_key(key: str) -> str:
+    return ".".join(norm_seg(s) for s in split_key(key))
+
+
+# ---------------- PropertySet ----------------
+@dataclass
+class Prop:
+    key: str
+    raw: str
+    file: str
+    line: int
+
+
+@dataclass
+class Resolved:
+    value: str
+    source: SourceKind
+    evidence: Evidence
+    note: str = ""
+
+
+@dataclass
+class PropertySet:
+    owner: str
+    env: dict = field(default_factory=dict)
+    entries: dict = field(default_factory=dict)      # norm -> Prop
+    order: list = field(default_factory=list)        # norm 插入顺序
+    unresolved: list = field(default_factory=list)
+
+    def put(self, f: RawFact) -> None:
+        n = norm_key(f.key)
+        if n not in self.entries:
+            self.order.append(n)
+        self.entries[n] = Prop(f.key, f.value, f.file, f.line)
+
+    def raw(self, key: str) -> Prop | None:
+        return self.entries.get(norm_key(key))
+
+    def get(self, key: str) -> Resolved | None:
+        p = self.raw(key)
+        if p is None:
+            return None
+        value, kind, note = self.resolve_placeholders(p.raw)
+        ev = Evidence(p.file, p.line, p.key, f"{p.key}={p.raw}", note)
+        if kind == SourceKind.UNKNOWN:
+            self.unresolved.append(Unresolved("PLACEHOLDER", f"{self.owner}: {p.key} 的占位符无法解析: {p.raw}", [ev]))
+        return Resolved(value, kind, ev, note)
+
+    def first(self, *keys: str) -> tuple[str, Resolved] | None:
+        for k in keys:
+            r = self.get(k)
+            if r is not None:
+                return k, r
+        return None
+
+    def has_prefix(self, prefix: str) -> bool:
+        n = norm_key(prefix) + "."
+        return any(k.startswith(n) for k in self.entries)
+
+    def children(self, prefix: str) -> list[str]:
+        """prefix 下一层子段（原文形式，去重保序）。"""
+        pn = [norm_seg(s) for s in split_key(prefix)]
+        out: list[str] = []
+        for n in self.order:
+            p = self.entries[n]
+            segs = split_key(p.key)
+            if len(segs) <= len(pn):
+                continue
+            if [norm_seg(s) for s in segs[: len(pn)]] == pn:
+                child = segs[len(pn)]
+                if child.startswith("[") and child.endswith("]") and not child[1:-1].isdigit():
+                    child = child[1:-1]
+                if child not in out:
+                    out.append(child)
+        return out
+
+    def list_values(self, key: str) -> list[Resolved]:
+        """支持 'a,b' 字符串与 key[0]/key[1] 两种写法。"""
+        r = self.get(key)
+        if r is not None and r.value != "":
+            vals = [v.strip() for v in r.value.strip("[]").split(",") if v.strip()]
+            return [Resolved(v, r.source, r.evidence, r.note) for v in vals]
+        out = []
+        i = 0
+        while True:
+            ri = self.get(f"{key}[{i}]")
+            if ri is None:
+                break
+            out.append(ri)
+            i += 1
+        return out
+
+    # ---- 占位符 ----
+    def resolve_placeholders(self, raw: str, depth: int = 0) -> tuple[str, SourceKind, str]:
+        if "${" not in raw:
+            return raw, SourceKind.EXPLICIT, ""
+        if depth > 10:
+            return raw, SourceKind.UNKNOWN, "占位符递归过深"
+        out = ""
+        kind = SourceKind.EXPLICIT
+        notes: list[str] = []
+        i = 0
+        while i < len(raw):
+            j = raw.find("${", i)
+            if j < 0:
+                out += raw[i:]
+                break
+            out += raw[i:j]
+            k, lvl = j + 2, 1
+            while k < len(raw) and lvl:
+                if raw.startswith("${", k):
+                    lvl += 1
+                    k += 2
+                    continue
+                if raw[k] == "}":
+                    lvl -= 1
+                k += 1
+            body = raw[j + 2: k - 1]
+            name, default = _split_default(body)
+            val, sub_kind, note = self._lookup(name, default, depth)
+            notes.append(note)
+            if sub_kind == SourceKind.UNKNOWN:
+                kind = SourceKind.UNKNOWN
+            elif sub_kind == SourceKind.PLACEHOLDER_DEFAULT and kind == SourceKind.EXPLICIT:
+                kind = SourceKind.PLACEHOLDER_DEFAULT
+            out += val
+            i = k
+        return out, kind, "; ".join(n for n in notes if n)
+
+    def _lookup(self, name: str, default: str | None, depth: int):
+        p = self.entries.get(norm_key(name))
+        if p is not None:
+            v, k, n = self.resolve_placeholders(p.raw, depth + 1)
+            return v, k, f"${{{name}}} 取自 {p.file}:{p.line}"
+        if name in self.env:
+            return str(self.env[name]), SourceKind.EXPLICIT, f"${{{name}}} 取自 .dda.yml env"
+        if default is not None:
+            v, k, n = self.resolve_placeholders(default, depth + 1)
+            return v, (SourceKind.UNKNOWN if k == SourceKind.UNKNOWN else SourceKind.PLACEHOLDER_DEFAULT), \
+                f"${{{name}}} 未定义，使用占位符默认值 {default}"
+        return "${" + name + "}", SourceKind.UNKNOWN, f"${{{name}}} 未定义且无默认值"
+
+
+def _split_default(body: str) -> tuple[str, str | None]:
+    lvl = 0
+    for i, ch in enumerate(body):
+        if body.startswith("${", i):
+            lvl += 1
+        elif ch == "}":
+            lvl -= 1
+        elif ch == ":" and lvl == 0:
+            return body[:i].strip(), body[i + 1:]
+    return body.strip(), None
+
+
+# ---------------- profile 合并 ----------------
+CONFIG_BASENAMES = ("bootstrap", "application")
+EXTS = (".yml", ".yaml", ".properties")
+
+
+def _profile_match(cond: str | None, active: list[str]) -> bool:
+    if cond is None:
+        return True
+    for alt in re.split(r"[,|]", cond):
+        alt = alt.strip()
+        if not alt:
+            continue
+        if alt.startswith("!"):
+            if alt[1:].strip() not in active:
+                return True
+        elif alt in active:
+            return True
+    return False
+
+
+@dataclass
+class LoadedFile:
+    rel: str
+    facts: list[RawFact]
+    degraded: bool = False
+
+
+def read_config_file(path: Path, root: Path, force_fallback: bool = False) -> tuple[LoadedFile | None, Unresolved | None]:
+    rel = path.relative_to(root).as_posix()
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return None, Unresolved("PARSE_ERROR", f"无法读取 {rel}: {e}", [Evidence(rel, 0, "", "")])
+    try:
+        if path.suffix == ".properties":
+            return LoadedFile(rel, load_properties(text, rel)), None
+        facts, degraded = load_yaml(text, rel, force_fallback)
+        return LoadedFile(rel, facts, degraded), None
+    except LoadError as e:
+        return None, Unresolved("PARSE_ERROR", f"{rel}: {e}", [Evidence(rel, 0, "", "")], "该文件配置未计入")
+
+
+def config_files(resource_dir: Path) -> dict[str, list[Path]]:
+    """按 base / profile 分组：{'bootstrap': [...], 'application': [...], 'application-prod': [...]}。"""
+    groups: dict[str, list[Path]] = {}
+    if not resource_dir.is_dir():
+        return groups
+    for p in sorted(resource_dir.iterdir()):
+        if p.is_file() and p.suffix in EXTS and p.stem.split("-")[0] in CONFIG_BASENAMES:
+            groups.setdefault(p.stem, []).append(p)
+    # yml 先、properties 后（后者覆盖）
+    for k in groups:
+        groups[k].sort(key=lambda x: (x.suffix == ".properties", x.name))
+    return groups
+
+
+def build_property_set(owner: str, resource_dir: Path, root: Path, profile: str | None,
+                       extra_files: list[Path], env: dict, force_fallback: bool = False):
+    """返回 (PropertySet, active_profiles, loaded_files, unresolved, degraded)。"""
+    unresolved: list[Unresolved] = []
+    degraded = False
+    groups = config_files(resource_dir)
+
+    loaded: dict[str, LoadedFile] = {}
+
+    def load(p: Path) -> LoadedFile | None:
+        nonlocal degraded
+        key = str(p)
+        if key not in loaded:
+            lf, err = read_config_file(p, root, force_fallback)
+            if err:
+                unresolved.append(err)
+            if lf is None:
+                return None
+            degraded = degraded or lf.degraded
+            loaded[key] = lf
+        return loaded[key]
+
+    # 1) 确定活动 profile
+    if profile:
+        active = [x.strip() for x in profile.split(",") if x.strip()]
+    else:
+        active = []
+        probe = PropertySet(owner, env)
+        for base in ("bootstrap", "application"):
+            for p in groups.get(base, []):
+                lf = load(p)
+                for f in (lf.facts if lf else []):
+                    if f.doc_profile is None:
+                        probe.put(f)
+        r = probe.get("spring.profiles.active")
+        if r and r.source != SourceKind.UNKNOWN and r.value:
+            active = [x.strip() for x in r.value.split(",") if x.strip()]
+        if not active:
+            active = ["default"]
+
+    ps = PropertySet(owner, env)
+    order: list[tuple[Path, bool]] = []   # (文件, 是否只取有条件文档)
+    for base in ("bootstrap", "application"):
+        for p in groups.get(base, []):
+            order.append((p, False))
+        for prof in active:
+            for p in groups.get(f"{base}-{prof}", []):
+                order.append((p, False))
+    # 基础文件：先无条件文档，再匹配 profile 的文档
+    used_files: list[str] = []
+    for p, _ in order:
+        lf = load(p)
+        if not lf:
+            continue
+        used_files.append(lf.rel)
+        for f in lf.facts:
+            if f.doc_profile is None:
+                ps.put(f)
+        for f in lf.facts:
+            if f.doc_profile is not None and _profile_match(f.doc_profile, active):
+                ps.put(f)
+    for p in extra_files:
+        lf = load(p)
+        if not lf:
+            continue
+        used_files.append(lf.rel)
+        for f in lf.facts:
+            if _profile_match(f.doc_profile, active):
+                ps.put(f)
+    return ps, active, used_files, unresolved, degraded
+
+
+def list_profiles(resource_dir: Path, root: Path) -> list[str]:
+    profs: set[str] = set()
+    for stem, paths in config_files(resource_dir).items():
+        if "-" in stem:
+            profs.add(stem.split("-", 1)[1])
+        for p in paths:
+            lf, _ = read_config_file(p, root)
+            for f in (lf.facts if lf else []):
+                if f.doc_profile:
+                    for alt in re.split(r"[,|]", f.doc_profile):
+                        alt = alt.strip().lstrip("!")
+                        if alt:
+                            profs.add(alt)
+    return sorted(profs)

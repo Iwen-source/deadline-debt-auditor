@@ -1,0 +1,8 @@
+<project>
+  <artifactId>gateway</artifactId>
+  <dependencies>
+    <dependency>
+      <artifactId>spring-cloud-starter-gateway</artifactId>
+    </dependency>
+  </dependencies>
+</project>

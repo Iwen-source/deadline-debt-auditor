@@ -1,0 +1,328 @@
+"""OpenFeign 客户端提取：@FeignClient 接口与方法、YAML/properties 配置、配置类字面量 Bean、断路器默认 TimeLimiter、幂等标记。"""
+from __future__ import annotations
+
+import re
+
+from .. import defaults
+from ..graph import ScanContext, Service
+from ..interval import Interval
+from ..javasrc import JavaFile, Member, ann, literal, match, split_top
+from ..model import Edge, Endpoint, Evidence, RetryPolicy, SourceKind, TimeoutPolicy, TimeValue, Unresolved
+from . import ensure_target_node, register_extractor, resolve_bool, resolve_time
+
+FEIGN_CONFIG_ROOTS = (
+    "spring.cloud.openfeign.client.config",
+    "feign.client.config",
+)
+MAPPING_METHODS = {
+    "GetMapping": "GET",
+    "PostMapping": "POST",
+    "PutMapping": "PUT",
+    "DeleteMapping": "DELETE",
+    "PatchMapping": "PATCH",
+}
+TIMEUNIT_MS = {
+    "MILLISECONDS": 1.0,
+    "SECONDS": 1000.0,
+    "MINUTES": 60000.0,
+    "MICROSECONDS": 1e-3,
+    "NANOSECONDS": 1e-6,
+}
+
+
+@register_extractor("feign")
+def extract_feign(ctx: ScanContext) -> None:
+    markers = [m.lower() for m in ctx.cfg.get("idempotency_markers", [])]
+    for svc in ctx.services.values():
+        bean_configs, global_beans = _scan_config_beans(ctx, svc)
+        cb_enabled, cb_ev = _circuitbreaker_enabled(ctx, svc)
+
+        for jf in svc.java(ctx.root):
+            for t in jf.types():
+                fa = ann(t, "FeignClient")
+                if not fa:
+                    continue
+                ev = ctx.ev(Evidence(jf.rel, fa.line, f"@FeignClient({t.name})", fa.raw))
+                raw_name = _arg_str(svc, fa.args.get("name") or fa.args.get("value"))
+                ctx_id = _arg_str(svc, fa.args.get("contextId")) or raw_name or t.name
+                raw_url = _arg_str(svc, fa.args.get("url"))
+                base_path = _arg_str(svc, fa.args.get("path")) or ""
+
+                callee = ensure_target_node(ctx, None if raw_url else raw_name, raw_url, ev)
+                endpoints, idem_evs = _extract_endpoints(ctx, jf, t, base_path, markers)
+
+                # YAML 配置：contextId -> name -> default
+                conn_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "connect-timeout")
+                read_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "read-timeout")
+                retryer_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "retryer")
+
+                # 配置类 Bean（configuration=X.class 或全局 @Configuration）
+                cfg_classes = _parse_class_refs(fa.args.get("configuration", ""))
+                bean_opt = None
+                bean_ret = None
+                for cn in cfg_classes:
+                    if cn in bean_configs:
+                        bean_opt = bean_opt or bean_configs[cn].get("options")
+                        bean_ret = bean_ret or bean_configs[cn].get("retryer")
+                if global_beans:
+                    bean_opt = bean_opt or global_beans.get("options")
+                    bean_ret = bean_ret or global_beans.get("retryer")
+
+                if conn_res is not None:
+                    conn_tv = resolve_time(ctx, conn_res, "int_ms")
+                elif bean_opt is not None:
+                    conn_tv = bean_opt[0]
+                else:
+                    conn_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.connect")
+
+                if read_res is not None:
+                    read_tv = resolve_time(ctx, read_res, "int_ms")
+                elif bean_opt is not None:
+                    read_tv = bean_opt[1]
+                else:
+                    read_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.read")
+
+                retries: list[RetryPolicy] = []
+                if retryer_res is not None and "NEVER_RETRY" not in retryer_res.value:
+                    rev = ctx.ev(retryer_res.evidence)
+                    if "Default" in retryer_res.value:
+                        retries.append(_default_feign_retryer(ctx, [rev], SourceKind.EXPLICIT))
+                    else:
+                        unk_max = float(ctx.cfg["thresholds"].get("unknown_attempts_max", 5))
+                        ctx.unresolved.append(
+                            Unresolved("DYNAMIC_CODE", f"自定义 Feign Retryer {retryer_res.value}", [rev])
+                        )
+                        retries.append(
+                            RetryPolicy("feign-retryer", Interval(1.0, unk_max, (rev.id,)), [], False, False,
+                                        None, "LOW", SourceKind.UNKNOWN, [rev], order=80)
+                        )
+                elif retryer_res is None and bean_ret is not None:
+                    retries.append(bean_ret)
+
+                extra_caps: list[tuple[str, TimeValue]] = []
+                if cb_enabled:
+                    tl_tv = _resolve_cb_timelimiter(ctx, svc, ctx_id, raw_name, t.name, cb_ev)
+                    extra_caps.append(("openfeign-circuitbreaker-timelimiter", tl_tv))
+
+                edge = Edge(
+                    id=f"{svc.node_id}->{callee}:{t.name}",
+                    caller=svc.node_id,
+                    callee=callee,
+                    kind="FEIGN",
+                    client_name=t.name,
+                    endpoints=endpoints,
+                    timeout=TimeoutPolicy(connect=conn_tv, read=read_tv, label="connect+read"),
+                    retries=retries,
+                    idempotency_evidence=idem_evs,
+                    evidence=[ev],
+                    extra_caps=extra_caps,
+                )
+                # 把接口简单名与 contextId/serviceName 记到 metadata 供 resilience4j 匹配
+                ctx.graph.add_edge(edge)
+
+
+def _arg_str(svc: Service, raw: str | None) -> str | None:
+    if not raw:
+        return None
+    lit = literal(raw)
+    s = lit if lit is not None else raw.strip()
+    val, kind, _ = svc.props.resolve_placeholders(s)
+    return None if kind == SourceKind.UNKNOWN else val
+
+
+def _first_client_prop(ctx: ScanContext, svc: Service, names: list[str | None], prop: str):
+    roots_hit: list[str] = []
+    chosen = None
+    for root in FEIGN_CONFIG_ROOTS:
+        if svc.props.has_prefix(root):
+            roots_hit.append(root)
+    if len(roots_hit) > 1:
+        # 只记一次
+        msg = f"{svc.name}: 同时存在 {roots_hit[0]} 与 {roots_hit[1]}"
+        if not any(m == msg for _, m, _ in ctx.infos):
+            ctx.infos.append(("ALIAS_CONFLICT", msg, []))
+    for n in names:
+        if not n:
+            continue
+        for root in FEIGN_CONFIG_ROOTS:
+            r = svc.props.get(f"{root}.{n}.{prop}")
+            if r is not None:
+                return r
+    return None
+
+
+def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str, markers: list[str]):
+    eps: list[Endpoint] = []
+    idem_evs: list[Evidence] = []
+    # 检查项目内或接口头幂等标记
+    for m in t.members:
+        if m.kind != "method":
+            continue
+        http_method = None
+        sub_path = ""
+        ev = None
+        for a in m.annotations:
+            if a.name in MAPPING_METHODS:
+                http_method = MAPPING_METHODS[a.name]
+                sub_path = literal(a.args.get("value") or a.args.get("path") or '""') or ""
+                ev = ctx.ev(Evidence(jf.rel, a.line, f"{t.name}.{m.name}", a.raw))
+            elif a.name == "RequestMapping":
+                sub_path = literal(a.args.get("value") or a.args.get("path") or '""') or ""
+                rm = a.args.get("method", "")
+                mm = re.search(r"(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)", rm)
+                http_method = mm.group(1) if mm else None
+                ev = ctx.ev(Evidence(jf.rel, a.line, f"{t.name}.{m.name}", a.raw))
+            if any(mk in a.name.lower() for mk in markers):
+                idem_evs.append(ctx.ev(Evidence(jf.rel, a.line, f"@{a.name}", a.raw, "幂等注解")))
+
+        sig_low = (m.params or "").lower()
+        for mk in markers:
+            if mk in sig_low:
+                idem_evs.append(ctx.ev(Evidence(jf.rel, m.line, f"{t.name}.{m.name}", m.params.strip(), f"参数含幂等标记 {mk}")))
+                break
+
+        if ev is not None or http_method is not None:
+            full_path = ("/" + "/".join(p.strip("/") for p in (base_path, sub_path) if p.strip("/")))
+            eps.append(Endpoint(http_method, full_path, ev))
+    return eps, idem_evs
+
+
+def _parse_class_refs(raw: str) -> list[str]:
+    return [m.group(1) for m in re.finditer(r"([A-Za-z_]\w*)\s*\.\s*class", raw)]
+
+
+def _default_feign_retryer(ctx: ScanContext, evs: list[Evidence], src: SourceKind) -> RetryPolicy:
+    p = float(defaults.raw("feign.retryer-default.period"))
+    mp = float(defaults.raw("feign.retryer-default.maxPeriod"))
+    ma = int(defaults.raw("feign.retryer-default.maxAttempts"))
+    ev_d = ctx.ev(defaults.evidence("feign.retryer-default.maxAttempts"))
+    all_evs = evs + [ev_d]
+    backoffs = [Interval.exact(min(p * (1.5 ** k), mp), (ev_d.id,)) for k in range(ma - 1)]
+    return RetryPolicy("feign-retryer", Interval.exact(ma, tuple(e.id for e in all_evs)), backoffs,
+                       False, True, None, "MEDIUM", src, all_evs, order=80)
+
+
+def _scan_config_beans(ctx: ScanContext, svc: Service) -> tuple[dict[str, dict], dict]:
+    by_class: dict[str, dict] = {}
+    global_beans: dict = {}
+    for jf in svc.java(ctx.root):
+        for t in jf.types():
+            is_global = ann(t, "Configuration") is not None
+            info: dict = {}
+            body_nc = jf.body_text(t, "nc")
+            body_ns = jf.body_text(t, "ns")
+            base_off = t.body[0] if t.body else 0
+
+            # Request.Options
+            for m in re.finditer(r"\bnew\s+Request\.Options\s*\(", body_ns):
+                p_open = m.end() - 1
+                p_close = match(body_ns, p_open)
+                if p_close < 0:
+                    continue
+                args = split_top(body_nc[p_open + 1: p_close])
+                line = jf.line(base_off + m.start())
+                ev = ctx.ev(Evidence(jf.rel, line, f"{t.name}:Request.Options", body_nc[m.start(): p_close + 1]))
+                opt = _parse_options_args(ctx, args, ev)
+                if opt:
+                    info["options"] = opt
+
+            # Retryer.Default / NEVER_RETRY
+            for m in re.finditer(r"\bnew\s+Retryer\.Default\s*\(", body_ns):
+                p_open = m.end() - 1
+                p_close = match(body_ns, p_open)
+                if p_close < 0:
+                    continue
+                args = split_top(body_nc[p_open + 1: p_close])
+                line = jf.line(base_off + m.start())
+                ev = ctx.ev(Evidence(jf.rel, line, f"{t.name}:Retryer.Default", body_nc[m.start(): p_close + 1]))
+                info["retryer"] = _parse_retryer_args(ctx, args, ev)
+
+            if info:
+                by_class[t.name] = info
+                if is_global:
+                    global_beans.update(info)
+    return by_class, global_beans
+
+
+def _eval_num(expr: str) -> float | None:
+    s = re.sub(r"[LlFfDd]\b", "", expr.strip().replace("_", ""))
+    if re.fullmatch(r"\d+(?:\.\d+)?(?:\s*\*\s*\d+(?:\.\d+)?)*", s):
+        val = 1.0
+        for part in s.split("*"):
+            val *= float(part.strip())
+        return val
+    return None
+
+
+def _unit_mul(expr: str) -> float | None:
+    for k, mul in TIMEUNIT_MS.items():
+        if k in expr:
+            return mul
+    return None
+
+
+def _parse_options_args(ctx: ScanContext, args: list[str], ev: Evidence):
+    if not args:
+        return (resolve_time(ctx, None, "int_ms", "feign.options.connect"),
+                resolve_time(ctx, None, "int_ms", "feign.options.read"))
+    if len(args) == 2:
+        c, r = _eval_num(args[0]), _eval_num(args[1])
+        if c is not None and r is not None:
+            return (TimeValue(Interval.exact(c, (ev.id,)), SourceKind.CODE_LITERAL, [ev]),
+                    TimeValue(Interval.exact(r, (ev.id,)), SourceKind.CODE_LITERAL, [ev]))
+    if len(args) >= 4:
+        c, cu, r, ru = _eval_num(args[0]), _unit_mul(args[1]), _eval_num(args[2]), _unit_mul(args[3])
+        if c is not None and cu and r is not None and ru:
+            return (TimeValue(Interval.exact(c * cu, (ev.id,)), SourceKind.CODE_LITERAL, [ev]),
+                    TimeValue(Interval.exact(r * ru, (ev.id,)), SourceKind.CODE_LITERAL, [ev]))
+    ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"Request.Options 参数非常量: {ev.raw}", [ev]))
+    unk = TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev])
+    return unk, unk
+
+
+def _parse_retryer_args(ctx: ScanContext, args: list[str], ev: Evidence) -> RetryPolicy:
+    if not args:
+        return _default_feign_retryer(ctx, [ev], SourceKind.CODE_LITERAL)
+    if len(args) == 3:
+        p, mp, ma = _eval_num(args[0]), _eval_num(args[1]), _eval_num(args[2])
+        if p is not None and mp is not None and ma is not None:
+            n = max(1, int(ma))
+            bo = [Interval.exact(min(p * (1.5 ** k), mp), (ev.id,)) for k in range(n - 1)]
+            return RetryPolicy("feign-retryer", Interval.exact(n, (ev.id,)), bo, False, True,
+                               None, "HIGH", SourceKind.CODE_LITERAL, [ev], order=80)
+    unk_max = float(ctx.cfg["thresholds"].get("unknown_attempts_max", 5))
+    ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"Retryer.Default 参数非常量: {ev.raw}", [ev]))
+    return RetryPolicy("feign-retryer", Interval(1.0, unk_max, (ev.id,)), [], False, False,
+                       None, "LOW", SourceKind.UNKNOWN, [ev], order=80)
+
+
+def _circuitbreaker_enabled(ctx: ScanContext, svc: Service) -> tuple[bool, Evidence | None]:
+    hit = svc.props.first("spring.cloud.openfeign.circuitbreaker.enabled", "feign.circuitbreaker.enabled")
+    if hit:
+        _, res = hit
+        if resolve_bool(res, False):
+            return True, ctx.ev(res.evidence)
+    return False, None
+
+
+def _resolve_cb_timelimiter(ctx: ScanContext, svc: Service, ctx_id: str | None,
+                            svc_name: str | None, iface_name: str, cb_ev: Evidence | None) -> TimeValue:
+    ps = svc.props
+    # 依次查找实例配置 -> configs.default -> 默认值表 1000ms
+    candidates = [x for x in (ctx_id, svc_name, iface_name) if x]
+    for name in candidates:
+        r = ps.get(f"resilience4j.timelimiter.instances.{name}.timeout-duration")
+        if r is not None:
+            return resolve_time(ctx, r, "duration")
+        bc = ps.get(f"resilience4j.timelimiter.instances.{name}.base-config")
+        if bc is not None:
+            rc = ps.get(f"resilience4j.timelimiter.configs.{bc.value}.timeout-duration")
+            if rc is not None:
+                return resolve_time(ctx, rc, "duration")
+    rc = ps.get("resilience4j.timelimiter.configs.default.timeout-duration")
+    if rc is not None:
+        return resolve_time(ctx, rc, "duration")
+    tv = resolve_time(ctx, None, "duration", default_id="openfeign.circuitbreaker.timelimiter")
+    if cb_ev:
+        tv.evidence = [cb_ev] + tv.evidence
+    return tv

@@ -1,0 +1,22 @@
+server:
+  port: 8081
+spring:
+  application:
+    name: order-service
+  cloud:
+    openfeign:
+      client:
+        config:
+          default:
+            connect-timeout: 300
+            read-timeout: 1500
+resilience4j:
+  retry:
+    instances:
+      productQuery:
+        max-attempts: 2
+        wait-duration: 200ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        enable-randomized-wait: true
+        randomized-wait-factor: 0.3

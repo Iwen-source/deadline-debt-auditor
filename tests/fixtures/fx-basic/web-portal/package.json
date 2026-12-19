@@ -1,0 +1,9 @@
+{
+  "name": "web-portal",
+  "version": "1.0.0",
+  "dependencies": {
+    "vue": "^3.4.0",
+    "axios": "^1.7.0",
+    "axios-retry": "^4.3.0"
+  }
+}

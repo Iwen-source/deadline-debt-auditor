@@ -1,0 +1,209 @@
+"""Spring Cloud Gateway 路由、超时、Retry 过滤器提取（兼容经典前缀与 4.3+ server.webflux 前缀）。"""
+from __future__ import annotations
+
+import re
+
+from .. import defaults
+from ..graph import ScanContext, Service
+from ..interval import Interval
+from ..model import Edge, Endpoint, Evidence, RetryPolicy, SourceKind, TimeoutPolicy
+from ..units import UnitError, parse_duration
+from . import ensure_target_node, register_extractor, resolve_bool, resolve_count, resolve_time
+
+GW_ROOTS = (
+    "spring.cloud.gateway.server.webflux",
+    "spring.cloud.gateway",
+)
+
+
+def _pick_root(svc: Service, ctx: ScanContext) -> str:
+    present = [r for r in GW_ROOTS if svc.props.has_prefix(r)]
+    if len(present) > 1:
+        ctx.infos.append(("ALIAS_CONFLICT", f"{svc.name}: 同时存在 {present[0]} 与 {present[1]}，优先取 {present[0]}", []))
+    return present[0] if present else GW_ROOTS[1]
+
+
+@register_extractor("gateway")
+def extract_gateway(ctx: ScanContext) -> None:
+    for svc in ctx.gateways():
+        root = _pick_root(svc, ctx)
+        ps = svc.props
+
+        g_conn = resolve_time(ctx, ps.get(f"{root}.httpclient.connect-timeout"), "int_ms",
+                              default_id="gateway.httpclient.connect-timeout")
+        g_resp = resolve_time(ctx, ps.get(f"{root}.httpclient.response-timeout"), "duration",
+                              default_id="gateway.httpclient.response-timeout")
+
+        default_retries = _extract_filters_retries(ctx, svc, f"{root}.default-filters")
+
+        idx = 0
+        while ps.has_prefix(f"{root}.routes[{idx}]"):
+            rp = f"{root}.routes[{idx}]"
+            idx += 1
+            rid_res = ps.get(f"{rp}.id")
+            uri_res = ps.get(f"{rp}.uri")
+            if uri_res is None:
+                continue
+            rid = rid_res.value if rid_res else f"route-{idx - 1}"
+            ev = ctx.ev(uri_res.evidence)
+
+            uri = uri_res.value.strip()
+            target_svc = uri[5:].split("/")[0] if uri.startswith("lb://") else None
+            callee = ensure_target_node(ctx, target_svc, None if target_svc else uri, ev)
+
+            m_conn_res = ps.get(f"{rp}.metadata.connect-timeout")
+            m_resp_res = ps.get(f"{rp}.metadata.response-timeout")
+            conn = resolve_time(ctx, m_conn_res, "int_ms", neg_is_unbounded=True) if m_conn_res else g_conn
+            resp = resolve_time(ctx, m_resp_res, "int_ms", neg_is_unbounded=True) if m_resp_res else g_resp
+
+            endpoints = _extract_predicates(ctx, svc, f"{rp}.predicates")
+            route_retries = list(default_retries) + _extract_filters_retries(ctx, svc, f"{rp}.filters")
+
+            evs = [ev]
+            if rid_res:
+                evs.append(ctx.ev(rid_res.evidence))
+            edge = Edge(
+                id=f"{svc.node_id}->{callee}:{rid}",
+                caller=svc.node_id,
+                callee=callee,
+                kind="GW_SVC",
+                client_name=rid,
+                endpoints=endpoints,
+                timeout=TimeoutPolicy(connect=conn, read=resp, label="connect+response"),
+                retries=route_retries,
+                evidence=evs,
+            )
+            ctx.graph.add_edge(edge)
+
+
+def _extract_predicates(ctx: ScanContext, svc: Service, prefix: str) -> list[Endpoint]:
+    ps = svc.props
+    paths: list[tuple[str, Evidence]] = []
+    methods: list[str] = []
+    i = 0
+    while True:
+        shorthand = ps.get(f"{prefix}[{i}]")
+        name_res = ps.get(f"{prefix}[{i}].name")
+        if shorthand is None and name_res is None:
+            break
+        if shorthand is not None and shorthand.value:
+            ev = ctx.ev(shorthand.evidence)
+            m = re.match(r"^\s*([A-Za-z]+)\s*=\s*(.+)$", shorthand.value)
+            if m:
+                kind, arg = m.group(1), m.group(2)
+                if kind.lower() == "path":
+                    for p in arg.split(","):
+                        if p.strip():
+                            paths.append((p.strip(), ev))
+                elif kind.lower() == "method":
+                    methods.extend(x.strip().upper() for x in arg.split(",") if x.strip())
+        elif name_res is not None:
+            kind = name_res.value.strip().lower()
+            ev = ctx.ev(name_res.evidence)
+            args_p = f"{prefix}[{i}].args"
+            vals: list[str] = []
+            for ch in ps.children(args_p):
+                for rv in ps.list_values(f"{args_p}.{ch}"):
+                    vals.append(rv.value)
+            if kind == "path":
+                for v in vals:
+                    paths.append((v, ev))
+            elif kind == "method":
+                methods.extend(v.upper() for v in vals)
+        i += 1
+
+    if not paths:
+        paths = [("/**", Evidence("", 0, "", ""))]
+    if not methods:
+        return [Endpoint(None, p, ev if ev.file else None) for p, ev in paths]
+    return [Endpoint(m, p, ev if ev.file else None) for m in methods for p, ev in paths]
+
+
+def _extract_filters_retries(ctx: ScanContext, svc: Service, prefix: str) -> list[RetryPolicy]:
+    ps = svc.props
+    out: list[RetryPolicy] = []
+    i = 0
+    while True:
+        shorthand = ps.get(f"{prefix}[{i}]")
+        name_res = ps.get(f"{prefix}[{i}].name")
+        if shorthand is None and name_res is None:
+            break
+        if shorthand is not None and shorthand.value:
+            m = re.match(r"^\s*Retry\s*(?:=\s*(.+))?$", shorthand.value)
+            if m:
+                ev = ctx.ev(shorthand.evidence)
+                arg_str = (m.group(1) or "").strip()
+                parts = [x.strip() for x in arg_str.split(",")] if arg_str else []
+                if parts and parts[0].isdigit():
+                    n = int(parts[0]) + 1
+                    src = shorthand.source
+                else:
+                    n = int(defaults.raw("gateway.retry.retries")) + 1
+                    src = SourceKind.FRAMEWORK_DEFAULT
+                # Retry=retries,statuses,methods,series
+                methods = {parts[2].upper()} if len(parts) >= 3 and parts[2] else set(defaults.raw("gateway.retry.methods"))
+                out.append(
+                    RetryPolicy(
+                        mechanism="gateway-retry",
+                        attempts=Interval.exact(n, (ev.id,)),
+                        backoff_ms=[],
+                        jitter=False,
+                        exponential=False,
+                        applies_to_methods=methods,
+                        confidence="HIGH",
+                        source=src,
+                        evidence=[ev],
+                        order=20,
+                    )
+                )
+        elif name_res is not None and name_res.value.strip() == "Retry":
+            ap = f"{prefix}[{i}].args"
+            ev_name = ctx.ev(name_res.evidence)
+            r_res = ps.get(f"{ap}.retries")
+            attempts, src, evs, _ = resolve_count(ctx, r_res, add_initial=True, default_id="gateway.retry.retries")
+            if ev_name not in evs:
+                evs.insert(0, ev_name)
+
+            m_vals = [rv.value.upper() for rv in ps.list_values(f"{ap}.methods")]
+            if m_vals:
+                methods = set(m_vals)
+            else:
+                methods = set(defaults.raw("gateway.retry.methods"))
+                evs.append(ctx.ev(defaults.evidence("gateway.retry.methods")))
+
+            # backoff
+            bo_disabled = resolve_bool(ps.get(f"{ap}.backoff.disabled"), default=False)
+            fb_res = ps.get(f"{ap}.backoff.firstBackoff") or ps.get(f"{ap}.backoff.first-backoff")
+            mb_res = ps.get(f"{ap}.backoff.maxBackoff") or ps.get(f"{ap}.backoff.max-backoff")
+            fac_res = ps.get(f"{ap}.backoff.factor")
+            backoffs: list[Interval] = []
+            exp = False
+            if fb_res and not bo_disabled:
+                try:
+                    fb_ms, _ = parse_duration(fb_res.value)
+                    mb_ms = parse_duration(mb_res.value)[0] if mb_res else float("inf")
+                    fac = float(fac_res.value) if fac_res else 2.0
+                    exp = fac > 1.0
+                    cnt = max(0, int(attempts.hi if not attempts.has_inf else 5) - 1)
+                    for k in range(cnt):
+                        v = min(fb_ms * (fac ** k), mb_ms)
+                        backoffs.append(Interval.exact(v, (ctx.ev(fb_res.evidence).id,)))
+                except (UnitError, ValueError):
+                    pass
+
+            out.append(
+                RetryPolicy(
+                    mechanism="gateway-retry",
+                    attempts=attempts,
+                    backoff_ms=backoffs,
+                    jitter=False,
+                    exponential=exp,
+                    applies_to_methods=methods,
+                    confidence="HIGH",
+                    source=src,
+                    evidence=evs,
+                    order=20,
+                )
+            )
+        i += 1
+    return out

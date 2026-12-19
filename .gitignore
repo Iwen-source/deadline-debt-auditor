@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+
+# Tool outputs & test temp dirs
+.dda/
+tests/.tmp/
+
+# Local design draft (contains internal notes)
+设计方案-v2.md
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

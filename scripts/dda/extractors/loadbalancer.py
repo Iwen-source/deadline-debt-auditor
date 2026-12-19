@@ -1,0 +1,112 @@
+"""Spring Cloud LoadBalancer 重试、Netflix Ribbon 超时/重试、Hystrix 超时提取（兼容 Boot 2.x / 3.x）。"""
+from __future__ import annotations
+
+from .. import defaults
+from ..discover import has_dep
+from ..graph import ScanContext, Service
+from ..interval import Interval
+from ..model import RetryPolicy, SourceKind
+from . import register_extractor, resolve_bool, resolve_count, resolve_time
+
+
+@register_extractor("loadbalancer")
+def extract_loadbalancer(ctx: ScanContext) -> None:
+    for svc in ctx.services.values():
+        ps = svc.props
+        feign_edges = [e for e in ctx.graph.out_edges(svc.node_id) if e.kind == "FEIGN"]
+        if not feign_edges:
+            continue
+
+        # 1) Spring Cloud LoadBalancer 重试
+        lb_enabled_res = ps.get("spring.cloud.loadbalancer.retry.enabled")
+        has_spring_retry = has_dep(svc.module.pom_text, "spring-retry")
+        if (lb_enabled_res is not None and resolve_bool(lb_enabled_res, False)) or (
+            lb_enabled_res is None and ps.has_prefix("spring.cloud.loadbalancer.retry") and has_spring_retry
+        ):
+            same_iv, s_src, s_evs, _ = resolve_count(
+                ctx, ps.get("spring.cloud.loadbalancer.retry.max-retries-on-same-service-instance"),
+                add_initial=True, default_id="loadbalancer.retry.max-retries-on-same-service-instance",
+            )
+            next_iv, n_src, n_evs, _ = resolve_count(
+                ctx, ps.get("spring.cloud.loadbalancer.retry.max-retries-on-next-service-instance"),
+                add_initial=True, default_id="loadbalancer.retry.max-retries-on-next-service-instance",
+            )
+            all_ops_res = ps.get("spring.cloud.loadbalancer.retry.retry-on-all-operations")
+            all_ops = resolve_bool(all_ops_res, bool(defaults.raw("loadbalancer.retry.retry-on-all-operations")))
+            attempts = same_iv.mul(next_iv)
+            evs = []
+            if lb_enabled_res:
+                evs.append(ctx.ev(lb_enabled_res.evidence))
+            evs.extend(e for e in s_evs + n_evs if e not in evs)
+            if all_ops_res:
+                evs.append(ctx.ev(all_ops_res.evidence))
+            src = SourceKind.UNKNOWN if SourceKind.UNKNOWN in (s_src, n_src) else (
+                SourceKind.EXPLICIT if SourceKind.EXPLICIT in (s_src, n_src) else SourceKind.FRAMEWORK_DEFAULT
+            )
+            if attempts.hi > 1:
+                for edge in feign_edges:
+                    edge.retries.append(
+                        RetryPolicy(
+                            mechanism="lb-retry",
+                            attempts=attempts,
+                            backoff_ms=[],
+                            jitter=False,
+                            exponential=False,
+                            applies_to_methods=None if all_ops else {"GET"},
+                            confidence="HIGH",
+                            source=src,
+                            evidence=evs,
+                            order=60,
+                        )
+                    )
+
+        # 2) 旧栈 Ribbon（Boot 2.x 常见）：全局 ribbon.* 与 <callee>.ribbon.*
+        has_ribbon = ps.has_prefix("ribbon") or any(
+            ps.has_prefix(f"{ctx.graph.nodes[e.callee].name}.ribbon") for e in feign_edges
+        )
+        if has_ribbon:
+            for edge in feign_edges:
+                target = ctx.graph.nodes[edge.callee].name
+                r_conn = ps.get(f"{target}.ribbon.ConnectTimeout") or ps.get("ribbon.ConnectTimeout")
+                r_read = ps.get(f"{target}.ribbon.ReadTimeout") or ps.get("ribbon.ReadTimeout")
+                # 仅当 Feign 自身落在框架默认值时，Ribbon 超时生效覆盖
+                if r_conn and edge.timeout.connect and edge.timeout.connect.source == SourceKind.FRAMEWORK_DEFAULT:
+                    edge.timeout.connect = resolve_time(ctx, r_conn, "int_ms")
+                if r_read and edge.timeout.read and edge.timeout.read.source == SourceKind.FRAMEWORK_DEFAULT:
+                    edge.timeout.read = resolve_time(ctx, r_read, "int_ms")
+
+                same_r = ps.get(f"{target}.ribbon.MaxAutoRetries") or ps.get("ribbon.MaxAutoRetries")
+                next_r = ps.get(f"{target}.ribbon.MaxAutoRetriesNextServer") or ps.get("ribbon.MaxAutoRetriesNextServer")
+                all_r = ps.get(f"{target}.ribbon.OkToRetryOnAllOperations") or ps.get("ribbon.OkToRetryOnAllOperations")
+                if same_r is not None or next_r is not None or all_r is not None:
+                    s_iv, s_src, s_evs, _ = resolve_count(ctx, same_r, add_initial=True, default_id="ribbon.MaxAutoRetries")
+                    n_iv, n_src, n_evs, _ = resolve_count(ctx, next_r, add_initial=True, default_id="ribbon.MaxAutoRetriesNextServer")
+                    all_ops = resolve_bool(all_r, False)
+                    att = s_iv.mul(n_iv)
+                    evs = list(dict.fromkeys(s_evs + n_evs + ([ctx.ev(all_r.evidence)] if all_r else [])))
+                    src = SourceKind.EXPLICIT if SourceKind.EXPLICIT in (s_src, n_src) else SourceKind.FRAMEWORK_DEFAULT
+                    if att.hi > 1:
+                        edge.retries.append(
+                            RetryPolicy(
+                                mechanism="ribbon",
+                                attempts=att,
+                                backoff_ms=[],
+                                jitter=False,
+                                exponential=False,
+                                applies_to_methods=None if all_ops else {"GET"},
+                                confidence="HIGH",
+                                source=src,
+                                evidence=evs,
+                                order=60,
+                            )
+                        )
+
+        # 3) 旧栈 Hystrix（feign.hystrix.enabled=true）
+        hy_en = ps.get("feign.hystrix.enabled")
+        if hy_en and resolve_bool(hy_en, False):
+            hy_ev = ctx.ev(hy_en.evidence)
+            hy_to = ps.get("hystrix.command.default.execution.isolation.thread.timeoutInMilliseconds")
+            tv = resolve_time(ctx, hy_to, "int_ms", default_id="hystrix.timeout")
+            tv.evidence = [hy_ev] + [e for e in tv.evidence if e != hy_ev]
+            for edge in feign_edges:
+                edge.extra_caps.append(("hystrix-timeout", tv))

@@ -1,0 +1,160 @@
+"""规则集测试：覆盖全部 12 条 MVP 规则的正例、反例、POSSIBLE 区间不确定例与 suppress 校验。"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from dda.calculator import compute_chain
+from dda.config import DEFAULTS
+from dda.discover import VersionInfo
+from dda.graph import Graph, ScanContext, Service
+from dda.discover import Module
+from dda.props import PropertySet
+from dda.interval import Interval
+from dda.model import (
+    IDEMPOTENT,
+    NON_IDEMPOTENT,
+    Chain,
+    Edge,
+    Endpoint,
+    Evidence,
+    Node,
+    RetryPolicy,
+    SourceKind,
+    TimeoutPolicy,
+    TimeValue,
+)
+from dda.rules import evaluate_rules
+
+
+def _mk_ctx(graph: Graph, cfg_override: dict | None = None) -> ScanContext:
+    cfg = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v) for k, v in DEFAULTS.items()}
+    if cfg_override:
+        cfg.update(cfg_override)
+    return ScanContext(root=Path("."), cfg=cfg, versions=VersionInfo(), graph=graph)
+
+
+def _eval(ctx: ScanContext, chains: list[Chain]):
+    mm = {c.id: compute_chain(c, ctx.graph) for c in chains}
+    return evaluate_rules(ctx, chains, mm)
+
+
+def test_budget_overflow_definite_possible_and_negative():
+    g = Graph()
+    g.add_node(Node("gw:g", "GW", "g"))
+    g.add_node(Node("svc:s", "SVC", "s", local_ms=Interval(0, 5000)))  # 区间不确定 -> POSSIBLE
+    g.add_edge(Edge("e1", "gw:g", "svc:s", "GW_SVC", "r1",
+                    timeout=TimeoutPolicy(connect=TimeValue(Interval.exact(500), SourceKind.EXPLICIT),
+                                          read=TimeValue(Interval.exact(2000), SourceKind.EXPLICIT))))
+    ch = Chain("c1", "gw:g", ["gw:g", "svc:s"], ["e1"], IDEMPOTENT)
+    fs = _eval(_mk_ctx(g), [ch])
+    bo = [f for f in fs if f.rule == "BUDGET_OVERFLOW"]
+    assert len(bo) == 1 and bo[0].certainty == "POSSIBLE" and bo[0].severity == "MED"
+
+    # 反例：内层 <= 外层 cap
+    g.nodes["svc:s"].local_ms = Interval.exact(2000)
+    fs2 = _eval(_mk_ctx(g), [ch])
+    assert not [f for f in fs2 if f.rule == "BUDGET_OVERFLOW"]
+
+
+def test_unbounded_wait_and_connect_read_imbalance():
+    g = Graph()
+    g.add_node(Node("svc:a", "SVC", "a"))
+    g.add_node(Node("svc:b", "SVC", "b"))
+    # connect 落到 10000 默认 (<30000 不触发 UNBOUNDED_WAIT，但触发 CONNECT_READ_IMBALANCE)，read 落到 60000 默认 (触发 UNBOUNDED_WAIT)
+    g.add_edge(Edge("e1", "svc:a", "svc:b", "FEIGN", "BClient",
+                    timeout=TimeoutPolicy(
+                        connect=TimeValue(Interval.exact(10000), SourceKind.FRAMEWORK_DEFAULT),
+                        read=TimeValue(Interval.exact(60000), SourceKind.FRAMEWORK_DEFAULT),
+                    )))
+    ch = Chain("c1", "svc:a", ["svc:a", "svc:b"], ["e1"], IDEMPOTENT)
+    fs = _eval(_mk_ctx(g), [ch])
+    assert any(f.rule == "UNBOUNDED_WAIT" and f.severity == "HIGH" for f in fs)
+
+    # connect >= read 正例
+    g.edges["e1"].timeout = TimeoutPolicy(
+        connect=TimeValue(Interval.exact(2000), SourceKind.EXPLICIT),
+        read=TimeValue(Interval.exact(1500), SourceKind.EXPLICIT),
+    )
+    fs2 = _eval(_mk_ctx(g), [ch])
+    assert any(f.rule == "CONNECT_READ_IMBALANCE" and f.severity == "LOW" for f in fs2)
+    assert not any(f.rule == "UNBOUNDED_WAIT" for f in fs2)
+
+
+def test_retry_amplification_multi_layer_non_idempotent_and_backoff():
+    g = Graph()
+    g.add_node(Node("gw:g", "GW", "g"))
+    g.add_node(Node("svc:a", "SVC", "a"))
+    g.add_node(Node("svc:b", "SVC", "b"))
+    g.add_edge(Edge(
+        "e1", "gw:g", "svc:a", "GW_SVC", "r1",
+        timeout=TimeoutPolicy(connect=TimeValue(Interval.exact(500), SourceKind.EXPLICIT),
+                              read=TimeValue(Interval.exact(9000), SourceKind.EXPLICIT)),
+        retries=[RetryPolicy("gateway-retry", Interval(1, 5), [], False, False, {"GET"}, "LOW", SourceKind.UNKNOWN, order=20)],
+    ))
+    ev_ep = Evidence("BClient.java", 10, "post", "@PostMapping")
+    g.add_edge(Edge(
+        "e2", "svc:a", "svc:b", "FEIGN", "BClient",
+        endpoints=[Endpoint("POST", "/pay", ev_ep), Endpoint("GET", "/q", ev_ep)],
+        timeout=TimeoutPolicy(connect=TimeValue(Interval.exact(200), SourceKind.EXPLICIT),
+                              read=TimeValue(Interval.exact(1000), SourceKind.EXPLICIT)),
+        retries=[RetryPolicy("resilience4j", Interval.exact(2), [Interval.exact(200)], False, True, None, "HIGH", SourceKind.EXPLICIT, order=40)],
+    ))
+    ch_get = Chain("cg", "gw:g", ["gw:g", "svc:a", "svc:b"], ["e1", "e2"], IDEMPOTENT)
+    ch_post = Chain("cp", "gw:g", ["gw:g", "svc:a", "svc:b"], ["e1", "e2"], NON_IDEMPOTENT)
+    fs = _eval(_mk_ctx(g), [ch_get, ch_post])
+    by_rule = {f.rule: f for f in fs}
+
+    # 放大倍数 [2, 10] > 4 -> POSSIBLE
+    assert by_rule["RETRY_AMPLIFICATION"].certainty == "POSSIBLE"
+    assert by_rule["MULTI_LAYER_RETRY"].certainty == "POSSIBLE"
+    assert by_rule["NON_IDEMPOTENT_RETRY"].severity == "HIGH"
+    assert any(f.rule == "NO_BACKOFF_JITTER" and f.severity == "MED" for f in fs)
+    assert any(f.rule == "NO_BACKOFF_JITTER" and f.severity == "LOW" for f in fs)
+
+    # 补上幂等证据后 NON_IDEMPOTENT_RETRY 消失
+    g.edges["e2"].idempotency_evidence = [Evidence("BClient.java", 11, "Idempotency-Key", "header")]
+    fs_idem = _eval(_mk_ctx(g), [ch_post])
+    assert not any(f.rule == "NON_IDEMPOTENT_RETRY" for f in fs_idem)
+
+
+def test_timelimiter_unit_cycle_bypass_and_suppress():
+    g = Graph()
+    g.add_node(Node("fe:web", "FE", "web"))
+    g.add_node(Node("gw:g", "GW", "g"))
+    g.add_node(Node("svc:a", "SVC", "a"))
+    g.add_node(Node("svc:b", "SVC", "b"))
+    g.add_edge(Edge("e_fe_svc", "fe:web", "svc:a", "FE_SVC", "directHttp",
+                    timeout=TimeoutPolicy(total_per_attempt=TimeValue(Interval.exact(3000), SourceKind.EXPLICIT))))
+    g.add_edge(Edge(
+        "e_ab", "svc:a", "svc:b", "FEIGN", "BClient",
+        timeout=TimeoutPolicy(connect=TimeValue(Interval.exact(200), SourceKind.EXPLICIT),
+                              read=TimeValue(Interval.exact(5000), SourceKind.EXPLICIT)),
+        extra_caps=[("openfeign-circuitbreaker-timelimiter", TimeValue(Interval.exact(1000), SourceKind.FRAMEWORK_DEFAULT))],
+    ))
+    g.add_edge(Edge(
+        "e_ba", "svc:b", "svc:a", "FEIGN", "AClient",
+        timeout=TimeoutPolicy(connect=TimeValue(Interval.exact(200), SourceKind.EXPLICIT),
+                              read=TimeValue(Interval.exact(1000), SourceKind.EXPLICIT)),
+    ))
+    cyc_chain = Chain("cc", "fe:web", ["fe:web", "svc:a", "svc:b", "svc:a"], ["e_fe_svc", "e_ab", "e_ba"], IDEMPOTENT, truncated_cycle=True)
+
+    ctx = _mk_ctx(g, {
+        "suppress": [
+            {"rule": "HIDDEN_DEFAULT_TIMELIMITER", "edge": "e_ab", "reason": "已知默认 1s"},
+            {"rule": "CALL_CYCLE", "reason": ""},  # 无 reason -> 抑制无效并报 INVALID_SUPPRESS
+        ]
+    })
+    # 注册一个网关服务以便触发 FRONTEND_BYPASS_GATEWAY
+    ctx.services["g"] = Service("g", Module(Path("."), "", "", Path(".")), PropertySet("g"), True, 8080, ["default"], [])
+    ctx.ineffective_tl.append(("e_ab", Evidence("A.java", 12, "@TimeLimiter", "@TimeLimiter"), "同步返回 String"))
+    ctx.unit_checks.append(("int_seconds", 3000.0, Evidence("application.yml", 5, "default-statement-timeout", "3000")))
+    ctx.unit_checks.append(("duration_bare", 3.0, Evidence("application.yml", 6, "response-timeout", "3")))
+
+    fs = _eval(ctx, [cyc_chain])
+    rules_hit = {f.rule: f for f in fs}
+    assert "INEFFECTIVE_TIMELIMITER" in rules_hit and rules_hit["INEFFECTIVE_TIMELIMITER"].severity == "HIGH"
+    assert "HIDDEN_DEFAULT_TIMELIMITER" in rules_hit and rules_hit["HIDDEN_DEFAULT_TIMELIMITER"].suppressed is True
+    assert "CALL_CYCLE" in rules_hit and rules_hit["CALL_CYCLE"].suppressed is False
+    assert "INVALID_SUPPRESS" in rules_hit
+    assert "FRONTEND_BYPASS_GATEWAY" in rules_hit
+    assert sum(1 for f in fs if f.rule == "UNIT_SUSPICIOUS") == 2

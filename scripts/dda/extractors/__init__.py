@@ -1,0 +1,154 @@
+"""Extractor 注册表与公共取值辅助函数。"""
+from __future__ import annotations
+
+import re
+from typing import Callable
+from urllib.parse import urlparse
+
+from .. import defaults
+from ..graph import ScanContext, Service
+from ..interval import Interval
+from ..model import Evidence, Node, SourceKind, TimeValue, Unresolved
+from ..props import Resolved
+from ..units import UnitError, parse_bool, parse_value
+
+EXTRACTORS: list[tuple[str, Callable[[ScanContext], None]]] = []
+
+
+def register_extractor(name: str):
+    def deco(fn: Callable[[ScanContext], None]):
+        EXTRACTORS.append((name, fn))
+        return fn
+    return deco
+
+
+def run_all_extractors(ctx: ScanContext) -> None:
+    if not EXTRACTORS:
+        from . import blindspots, feign, frontend_axios, gateway, loadbalancer, resilience4j, resources  # noqa: F401
+    order = ("gateway", "feign", "resilience4j", "loadbalancer", "resources", "frontend_axios", "blindspots")
+    by_name = dict(EXTRACTORS)
+    for name in order:
+        if name in by_name:
+            by_name[name](ctx)
+    for name, fn in EXTRACTORS:
+        if name not in order:
+            fn(ctx)
+
+
+def resolve_time(
+    ctx: ScanContext,
+    res: Resolved | None,
+    kind: str,
+    default_id: str | None = None,
+    neg_is_unbounded: bool = False,
+) -> TimeValue:
+    """将 Resolved 解析为 TimeValue，登记证据与单位可疑检查；缺失时回退默认值表或 UNKNOWN。"""
+    if res is None:
+        if default_id is not None:
+            tv = defaults.time_value(default_id)
+            for e in tv.evidence:
+                ctx.ev(e)
+            return tv
+        return TimeValue(Interval.unknown(), SourceKind.UNKNOWN, [])
+
+    ev = ctx.ev(res.evidence)
+    if res.source == SourceKind.UNKNOWN:
+        return TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev], res.note)
+
+    try:
+        val, u_note = parse_value(res.value, kind)
+    except UnitError as err:
+        ctx.unresolved.append(
+            Unresolved("PARSE_ERROR", f"无法解析数值 {res.evidence.key}={res.value}: {err}", [ev])
+        )
+        return TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev], str(err))
+
+    # 登记原始输入用于 UNIT_SUSPICIOUS 检查
+    raw_s = res.value.strip().strip('"').strip("'")
+    if kind == "int_seconds":
+        ctx.unit_checks.append(("int_seconds", val / 1000.0, ev))
+    elif kind == "duration" and re.fullmatch(r"\d+", raw_s):
+        ctx.unit_checks.append(("duration_bare", val, ev))
+    elif kind == "int_ms":
+        ctx.unit_checks.append(("int_ms", val, ev))
+
+    if neg_is_unbounded and val < 0:
+        return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "负值表示关闭超时")
+    if val == 0 and default_id == "axios.timeout":
+        return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "0 表示不设超时")
+
+    note = "; ".join(x for x in (res.note, u_note) if x)
+    return TimeValue(Interval.exact(val, (ev.id,)), res.source, [ev], note)
+
+
+def resolve_count(
+    ctx: ScanContext,
+    res: Resolved | None,
+    add_initial: bool = False,
+    default_id: str | None = None,
+) -> tuple[Interval, SourceKind, list[Evidence], str]:
+    """解析重试次数并统一归一化为总尝试次数 N。"""
+    unk_max = float(ctx.cfg["thresholds"].get("unknown_attempts_max", 5))
+    if res is None:
+        if default_id is not None:
+            ev = ctx.ev(defaults.evidence(default_id))
+            v = int(defaults.raw(default_id))
+            n = v + 1 if add_initial else v
+            note = f"默认={v} -> N={n}" if add_initial else f"默认 N={n}"
+            return Interval.exact(n, (ev.id,)), SourceKind.FRAMEWORK_DEFAULT, [ev], note
+        return Interval(1.0, unk_max), SourceKind.UNKNOWN, [], f"次数未知，按 [1, {int(unk_max)}]"
+
+    ev = ctx.ev(res.evidence)
+    if res.source == SourceKind.UNKNOWN:
+        return Interval(1.0, unk_max, (ev.id,)), SourceKind.UNKNOWN, [ev], res.note
+
+    try:
+        v = int(parse_value(res.value, "int_count")[0])
+    except UnitError as err:
+        ctx.unresolved.append(Unresolved("PARSE_ERROR", f"次数非法 {ev.key}={res.value}: {err}", [ev]))
+        return Interval(1.0, unk_max, (ev.id,)), SourceKind.UNKNOWN, [ev], str(err)
+
+    n = max(1, v + 1 if add_initial else v)
+    note = f"retries={v} -> N={n}" if add_initial else f"maxAttempts={v} -> N={n}"
+    if res.note:
+        note = f"{note}; {res.note}"
+    return Interval.exact(n, (ev.id,)), res.source, [ev], note
+
+
+def ensure_target_node(ctx: ScanContext, target_name: str | None, url: str | None, ev: Evidence) -> str:
+    """按服务名或 URL 匹配仓内服务节点；匹配不到创建 ext:<name> 外部节点。"""
+    if target_name:
+        for s in ctx.services.values():
+            if s.name.lower() == target_name.lower():
+                return s.node_id
+    if url:
+        u = url if "://" in url else f"http://{url}"
+        parsed = urlparse(u)
+        if parsed.scheme == "lb" and parsed.hostname:
+            for s in ctx.services.values():
+                if s.name.lower() == parsed.hostname.lower():
+                    return s.node_id
+            ext_name = parsed.hostname
+        else:
+            svc = ctx.service_by_port(parsed.port)
+            if svc:
+                return svc.node_id
+            ext_name = parsed.netloc or url
+    else:
+        ext_name = target_name or "unknown"
+
+    nid = f"ext:{ext_name}"
+    if nid not in ctx.graph.nodes:
+        tv = TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev], "仓外或未匹配目标")
+        ctx.graph.add_node(Node(id=nid, kind="EXT", name=ext_name, work=tv))
+        ctx.unresolved.append(
+            Unresolved("UNMATCHED", f"未在仓库内找到目标服务 {ext_name!r}，按外部节点 [0, ∞] 估算", [ev], nid)
+        )
+    return nid
+
+
+def resolve_bool(res: Resolved | None, default: bool = False) -> bool:
+    if res is None or res.source == SourceKind.UNKNOWN:
+        return default
+    b = parse_bool(res.value)
+    return default if b is None else b

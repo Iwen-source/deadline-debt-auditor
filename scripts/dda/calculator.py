@@ -1,0 +1,219 @@
+"""嵌套最坏耗时计算器（见设计方案 v2 第 3 节与第 8 节）。纯函数、无 I/O。"""
+from __future__ import annotations
+
+from .graph import Graph
+from .interval import INF, Interval
+from .model import Chain, ChainMetrics, Edge, EdgeMetrics, Node, RetryPolicy, SourceKind
+
+
+def _backoff_sum(rp: RetryPolicy, attempts: Interval) -> Interval:
+    """给定重试策略和尝试次数区间，计算总退避时长区间。"""
+    def sum_for(n: float) -> Interval:
+        if n <= 1:
+            return Interval.ZERO
+        if n == INF:
+            return Interval.unbounded() if any(b.hi > 0 for b in rp.backoff_ms) else Interval.ZERO
+        cnt = int(round(n)) - 1
+        if not rp.backoff_ms:
+            return Interval.ZERO
+        acc = Interval.ZERO
+        for i in range(cnt):
+            b = rp.backoff_ms[min(i, len(rp.backoff_ms) - 1)]
+            acc = acc + b
+        return acc
+
+    lo_b = sum_for(attempts.lo)
+    hi_b = sum_for(attempts.hi)
+    prov = tuple(e.id for e in rp.evidence)
+    return Interval(lo_b.lo, hi_b.hi, prov)
+
+
+def edge_cap(edge: Edge) -> tuple[Interval, list[str], list[SourceKind]]:
+    """合成单次尝试上限 cap(e)，返回 (cap, trace说明, 叶子SourceKind列表)。"""
+    tp = edge.timeout
+    caps: list[tuple[str, Interval]] = []
+    sources: list[SourceKind] = []
+    notes: list[str] = []
+
+    if tp.connect is not None or tp.read is not None:
+        c = tp.connect.interval if tp.connect else Interval.ZERO
+        r = tp.read.interval if tp.read else Interval.unbounded()
+        if tp.connect:
+            sources.append(tp.connect.source)
+        if tp.read:
+            sources.append(tp.read.source)
+        cr = c + r
+        lbl = tp.label or "connect+read"
+        caps.append((lbl, cr))
+
+    if tp.total_per_attempt is not None:
+        if tp.effective:
+            caps.append(("total_per_attempt", tp.total_per_attempt.interval))
+            sources.append(tp.total_per_attempt.source)
+        else:
+            notes.append(f"忽略不生效的 TimeLimiter({tp.total_per_attempt.interval.fmt()}): {tp.ineffective_reason}")
+
+    for lbl, tv in edge.extra_caps:
+        caps.append((lbl, tv.interval))
+        sources.append(tv.source)
+
+    if not caps:
+        return Interval.unbounded(), notes + ["无超时上限 -> ∞"], [SourceKind.UNBOUNDED]
+
+    cur = caps[0][1]
+    parts = [f"{caps[0][0]}={caps[0][1].fmt()}"]
+    for lbl, iv in caps[1:]:
+        cur = cur.min(iv)
+        parts.append(f"{lbl}={iv.fmt()}")
+    if len(parts) > 1:
+        notes.append(f"min({', '.join(parts)}) = {cur.fmt()}")
+    else:
+        notes.append(parts[0])
+    return cur, notes, sources
+
+
+def active_retries(edge: Edge, mc: str) -> list[RetryPolicy]:
+    em = edge.methods()
+    active = [r for r in edge.retries if r.applies(mc, em)]
+    # order 小在外层；计算嵌套耗时时从内到外展开
+    return sorted(active, key=lambda r: r.order, reverse=True)
+
+
+def compute_node_resources(node: Node, graph: Graph) -> tuple[Interval, list[str], list[SourceKind]]:
+    """计算服务节点本地耗时 + 资源串行耗时。"""
+    w = node.local_ms
+    traces: list[str] = []
+    sources: list[SourceKind] = []
+    if node.local_ms.hi > 0:
+        traces.append(f"local({node.name})={node.local_ms.fmt()}")
+    for rid in node.resources:
+        res = graph.nodes.get(rid)
+        if not res or not res.work:
+            continue
+        ops = Interval.exact(res.ops)
+        rw = ops.mul(res.work.interval)
+        w = w + rw
+        sources.append(res.work.source)
+        op_s = f"{res.ops}×" if res.ops != 1 else ""
+        traces.append(f"{res.name}={op_s}{res.work.interval.fmt()}")
+    return w, traces, sources
+
+
+def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
+    """自底向上计算整条链的三项指标与逐步算式。"""
+    trace: list[str] = []
+    leaf_sources: list[SourceKind] = []
+
+    if not chain.edges:
+        n0 = graph.nodes[chain.nodes[0]]
+        w0, rt, rs = compute_node_resources(n0, graph)
+        leaf_sources.extend(rs)
+        if rt:
+            trace.append(f"W({n0.name}) = {' + '.join(rt)} = {w0.fmt()}")
+        comp = _completeness(leaf_sources)
+        return ChainMetrics(chain.id, w0, Interval.ONE, [], Interval.ZERO, comp, trace)
+
+    # 先算末尾节点 W
+    tail = graph.nodes[chain.nodes[-1]]
+    if tail.kind in ("EXT", "RES") and tail.work is not None:
+        callee_w = tail.work.interval
+        leaf_sources.append(tail.work.source)
+        trace.append(f"W({tail.name}) = {callee_w.fmt()}")
+    else:
+        callee_w, rt, rs = compute_node_resources(tail, graph)
+        leaf_sources.extend(rs)
+        trace.append(f"W({tail.name}) = {' + '.join(rt) if rt else '0 ms'} = {callee_w.fmt()}")
+
+    edge_metrics_rev: list[EdgeMetrics] = []
+    amp = Interval.ONE
+    max_zombie = Interval.ZERO
+
+    # 从最后一条边向前递推
+    for idx in range(len(chain.edges) - 1, -1, -1):
+        eid = chain.edges[idx]
+        edge = graph.edges[eid]
+        caller = graph.nodes[edge.caller]
+        callee = graph.nodes[edge.callee]
+
+        cap, cap_notes, cap_srcs = edge_cap(edge)
+        leaf_sources.extend(cap_srcs)
+        unmodeled_leaf = (
+            idx == len(chain.edges) - 1
+            and callee.kind in ("SVC", "GW")
+            and not callee.resources
+            and callee.local_ms.hi == 0
+        )
+        if unmodeled_leaf:
+            attempt = cap
+            cap_notes.append("叶服务无内部耗时配置，按 A1 慢失败取 cap")
+        else:
+            attempt = cap.min(callee_w)
+
+        # 按内→外套用同一边上的所有生效重试机制
+        rps = active_retries(edge, chain.method_class)
+        obs = attempt
+        total_attempts = Interval.ONE
+        total_backoff = Interval.ZERO
+        min_first_backoff = Interval.ZERO
+
+        if not rps:
+            obs = attempt
+        else:
+            for i, rp in enumerate(rps):
+                leaf_sources.append(rp.source)
+                n_iv = rp.attempts
+                b_iv = _backoff_sum(rp, n_iv)
+                if i == 0 and rp.backoff_ms:
+                    min_first_backoff = rp.backoff_ms[0]
+                # 外层等待总退避 = 外层自身退避 + 外层每次尝试触发的内层退避
+                total_backoff = n_iv.mul(total_backoff) + b_iv
+                obs = n_iv.mul(obs) + b_iv
+                total_attempts = total_attempts.mul(n_iv)
+
+        zombie = callee_w.zombie_over(cap)
+        if total_attempts.hi <= 1:
+            conc = Interval.ONE
+        else:
+            denom = cap + min_first_backoff
+            conc = callee_w.ceil_div(denom).min(total_attempts).max(Interval.ONE)
+
+        amp = amp.mul(total_attempts)
+        max_zombie = max_zombie.max(zombie)
+
+        trace.append(
+            f"边 {caller.name}->{callee.name} [{chain.method_class}]: "
+            f"cap={cap.fmt()} ({'; '.join(cap_notes)}), "
+            f"N={total_attempts.fmt('')}, B={total_backoff.fmt()}, "
+            f"Obs={obs.fmt()}, Z={zombie.fmt()}"
+        )
+
+        edge_metrics_rev.append(
+            EdgeMetrics(eid, cap, total_attempts, total_backoff, obs, callee_w, zombie, conc)
+        )
+
+        # 若 caller 不是整条链的起点，算 W(caller) 供上一跳使用
+        if idx > 0:
+            cw, rt, rs = compute_node_resources(caller, graph)
+            leaf_sources.extend(rs)
+            callee_w = cw + obs
+            parts = (rt + [f"Obs({caller.name}->{callee.name})={obs.fmt()}"])
+            trace.append(f"W({caller.name}) = {' + '.join(parts)} = {callee_w.fmt()}")
+        else:
+            # 入口：若起点是 SVC（无 FE/GW），加上起点本地与资源耗时；若起点是 FE 或 GW，用户感知为 Obs(首边)
+            if caller.kind == "SVC":
+                cw, rt, rs = compute_node_resources(caller, graph)
+                leaf_sources.extend(rs)
+                user_worst = cw + obs
+            else:
+                user_worst = obs
+
+    edge_metrics = list(reversed(edge_metrics_rev))
+    trace.append(f"用户感知最坏 = {user_worst.fmt()}, 放大倍数 = {amp.fmt('x')}, 最大僵尸时长 = {max_zombie.fmt()}")
+    return ChainMetrics(chain.id, user_worst, amp, edge_metrics, max_zombie, _completeness(leaf_sources), trace)
+
+
+def _completeness(sources: list[SourceKind]) -> float:
+    if not sources:
+        return 1.0
+    known = sum(1 for s in sources if s != SourceKind.UNKNOWN)
+    return known / len(sources)
