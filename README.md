@@ -47,12 +47,12 @@ flowchart TB
 
     subgraph Entry["入口与协同层"]
         SK["SKILL.md<br/>Agent 审查流程编排"]:::entry
-        CLI["scripts/dda.py &amp; dda/cli.py<br/>scan / diff / --slo / --extra-config"]:::entry
+        CLI["scripts/dda.py &amp; dda/cli.py<br/>scan / diff / explain / --slo / --extra-config"]:::entry
     end
 
     subgraph Ingest["发现与配置解析层"]
-        DISC["discover.py &amp; maven.py<br/>模块发现 / 逐模块版本 / 依赖可见性"]:::ingest
-        PARSE["props.py / java_index.py / js_analysis.py<br/>配置合并 · Tree-sitter 语法与符号 · 框架默认值"]:::ingest
+        DISC["discover.py &amp; maven.py &amp; config.py<br/>模块发现 / 逐模块版本 / .dda.yml 与依赖可见性"]:::ingest
+        PARSE["props.py / defaults.py / java_index.py / js_analysis.py<br/>配置合并 · 框架默认值表 · Tree-sitter 语法与符号"]:::ingest
     end
 
     subgraph Extractors["7 类框架配置提取器 (scripts/dda/extractors/)"]
@@ -64,7 +64,7 @@ flowchart TB
     end
 
     subgraph Engine["图构建、区间预算模型与规则求解"]
-        GR["graph.py &amp; chains.py<br/>服务依赖图与候选调用链枚举"]:::core
+        GR["graph.py &amp; chains.py &amp; analysis.py<br/>服务依赖图 · 候选链枚举 · 因果缺口传播"]:::core
         CALC["interval.py &amp; calculator.py<br/>区间耗时上下界 · 退避与重试乘积"]:::core
         RULE["rules.py &amp; solver.py &amp; diff.py<br/>证据边界 · 风险判定 · 有条件预算求解 · Git 对比"]:::core
     end
@@ -102,14 +102,21 @@ sequenceDiagram
 
 ```text
 deadline-debt-auditor/
-├── requirements.txt                 # 经验证的解析依赖
 ├── SKILL.md                         # Agent Skill 规范与审查工作流指令
+├── requirements.txt                 # 经验证的 Python 解析依赖
+├── package.json / plugin.json / cordis.patch.yml # 插件打包、元数据与 DSH 挂载配置
+├── dsh/                             # DeepSeek Harness 适配器 (index.js)
+├── .claude-plugin/                  # Claude Code 插件清单 (plugin.json / marketplace.json)
+├── .github/workflows/               # GitHub Actions CI（pytest / Node / Java / POSIX 冒烟）
 ├── references/                      # 规则说明 (rules.md)、公式口径 (formulas.md)、框架默认值 (defaults.md)、实测验证 (validation.md, audits/)
 ├── scripts/
 │   ├── dda.py                       # CLI 入口脚本
 │   └── dda/
+│       ├── cli.py / config.py       # 子命令 (scan / diff / explain) 与 .dda.yml 配置加载
+│       ├── model.py / units.py      # 核心数据模型与时长/单位解析
+│       ├── defaults.py / data/defaults.json # 框架默认值加载与带出处默认值表
 │       ├── maven.py / java_index.py # 模块可见性、共享类型与使用方绑定
-│       ├── js_analysis.py           # 前端跨文件请求、覆盖与有界控制流
+│       ├── js_analysis.py           # 前端跨文件请求、覆盖、路由推断与有界控制流
 │       ├── analysis.py              # 按因果范围传播分析缺口
 │       ├── pipeline.py              # 端到端扫描管线编排
 │       ├── discover.py / loaders.py # 多模块服务发现与外部配置快照加载
@@ -119,7 +126,7 @@ deadline-debt-auditor/
 │       ├── interval.py / calculator.py # 区间耗时与重试放大计算模型
 │       ├── rules.py / solver.py / diff.py # 风险规则、SLO 预算求解与基线差异
 │       └── report.py                # Markdown / JSON 源码证据报告生成
-└── tests/                           # unit / rules / e2e (fx-basic, fx-healthy, fx-acceptance, fx-acceptance-raw) / integration (axios + Spring Boot)
+└── tests/                           # unit / rules / e2e (fx-basic, fx-healthy, fx-acceptance, fx-acceptance-raw) / plugin (DSH 打包注册) / integration (axios + shared-feign + Spring AOP)
 ```
 
 ## 三分钟运行

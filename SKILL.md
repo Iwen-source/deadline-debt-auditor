@@ -23,7 +23,7 @@ description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运�
 
 2. 先读扫描状态和输入质量，再读问题与逐跳推导。核对服务、请求入口、环境、配置来源、未解析项及路径截断。检查请求级 `endpoints` / `request_scope`、目标 `binding_status` / `binding_evidence` 和 `analysis_gaps`；不能用实例默认值代替逐请求覆盖。`partial` / `unsupported` 不表示安全；显式入口未匹配是参数错误。
 
-   相对 URL 不证明生产目标。必要时根据真实部署配置补充 `.dda.yml` 的 `frontend_targets`，写明前端名称或目录、URL 前缀和服务名；不能自造映射使报告通过。Vite 开发代理只在显式 `--frontend-mode development` 等对应上下文使用，不代替生产证据。
+   相对 URL 不直接证明生产部署目标。工具会先尝试匹配仓内唯一 Spring Cloud Gateway 路由表的具体 `Path` 谓词（排除 `/**` 等根通配）自动推断绑定，标记为 `binding_status=INFERRED`（附带网关路由证据，不触发阻断退出码 `2`）；无法自动推断时保持 `UNKNOWN`，并在报告第 7 节给出 `.dda.yml` `frontend_targets` 模板，必要时再根据真实部署配置补充（写明前端名称或目录、URL 前缀和服务名，不能自造映射使报告通过）。汇报时须把显式映射（`RESOLVED`）、网关路由表推断（`INFERRED`）与未匹配（`UNKNOWN`）分开说清。Vite 开发代理只在显式 `--frontend-mode development` 等对应上下文使用，不代替生产证据。
 
 3. 查看目标候选链或客户端证据，保持扫描上下文一致：
 
