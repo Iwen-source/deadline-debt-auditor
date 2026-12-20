@@ -185,8 +185,10 @@ def _make_feign_module_repo(base: Path, order_yml: str) -> None:
     (base / "payment-service/pom.xml").write_text("<project><artifactId>payment-service</artifactId></project>", encoding="utf-8")
 
 
-def test_feign_real_extraction_connect_read_imbalance_and_unbounded_wait(work_tmp):
-    # 1. 只配 readTimeout=800、不配 connectTimeout -> 真实提取路径触发 POSSIBLE CONNECT_READ_IMBALANCE
+def test_feign_real_extraction_connect_read_imbalance_and_unbounded_wait(work_tmp, monkeypatch):
+    from dda import defaults
+
+    # 1. 只配 readTimeout=800、不配 connectTimeout（feign.options.connect 已核实为 10000ms）-> DEFINITE CONNECT_READ_IMBALANCE
     r_read_only = work_tmp / "feign_read_only"
     _make_feign_module_repo(
         r_read_only,
@@ -195,21 +197,18 @@ def test_feign_real_extraction_connect_read_imbalance_and_unbounded_wait(work_tm
     res1 = run_scan(r_read_only)
     cri = [f for f in res1.findings if f.rule == "CONNECT_READ_IMBALANCE"]
     assert len(cri) == 1
-    assert cri[0].certainty == "POSSIBLE"
-    assert cri[0].gate_eligible is False
-    assert "10000ms" in cri[0].message and "defaults.json" in cri[0].message
+    assert cri[0].certainty == "DEFINITE"
+    assert "10000 ms" in cri[0].message
     assert not [f for f in res1.findings if f.rule == "UNBOUNDED_WAIT"]
 
-    # 2. Feign 完全不配超时 -> 真实提取路径触发 POSSIBLE UNBOUNDED_WAIT
+    # 2. Feign 完全不配超时（feign.options.read 已核实为 60000ms）-> DEFINITE HIGH UNBOUNDED_WAIT
     r_no_to = work_tmp / "feign_no_timeout"
     _make_feign_module_repo(r_no_to, "spring:\n  application:\n    name: order-service\n")
     res2 = run_scan(r_no_to)
     uw = [f for f in res2.findings if f.rule == "UNBOUNDED_WAIT"]
     assert len(uw) == 1
-    assert uw[0].certainty == "POSSIBLE"
-    assert uw[0].gate_eligible is False
-    assert "60000ms" in uw[0].message
-    assert res2.exit_code == 1  # 未核实默认导致 partial(1)，POSSIBLE 级不得触发阻断退出码 2
+    assert uw[0].certainty == "DEFINITE" and uw[0].severity == "HIGH"
+    assert "60000 ms" in uw[0].message
 
     # 3. 反例：显式配齐 connect=300 / read=1000 -> 两条规则均不误报
     r_healthy = work_tmp / "feign_healthy"
@@ -219,3 +218,18 @@ def test_feign_real_extraction_connect_read_imbalance_and_unbounded_wait(work_tm
     )
     res3 = run_scan(r_healthy)
     assert not [f for f in res3.findings if f.rule in ("CONNECT_READ_IMBALANCE", "UNBOUNDED_WAIT")]
+
+    # 4. 未核实默认分支（UNKNOWN + defaults.json 候选值）-> POSSIBLE 且 gate_eligible=False，不触发阻断退出码 2
+    orig_tbl = defaults.table()
+    patched = {
+        k: (dict(v, status="unverified") if k in ("feign.options.connect", "feign.options.read") else v)
+        for k, v in orig_tbl.items()
+    }
+    monkeypatch.setattr(defaults, "table", lambda: patched)
+    res_u1 = run_scan(r_read_only)
+    cri_u = [f for f in res_u1.findings if f.rule == "CONNECT_READ_IMBALANCE"]
+    assert len(cri_u) == 1 and cri_u[0].certainty == "POSSIBLE" and cri_u[0].gate_eligible is False
+    res_u2 = run_scan(r_no_to)
+    uw_u = [f for f in res_u2.findings if f.rule == "UNBOUNDED_WAIT"]
+    assert len(uw_u) == 1 and uw_u[0].certainty == "POSSIBLE" and uw_u[0].gate_eligible is False
+    assert res_u2.exit_code == 1

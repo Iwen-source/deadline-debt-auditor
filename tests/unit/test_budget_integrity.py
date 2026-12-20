@@ -30,10 +30,10 @@ def test_shared_deadline_limits_retries_and_backoff():
 
 
 def test_unverified_default_does_not_become_a_proven_timeout():
-    value = defaults.time_value("feign.options.read")
+    value = defaults.time_value("ribbon.ReadTimeout")
     assert value.source == SourceKind.UNKNOWN
     assert value.interval.lo == 0 and value.interval.hi == INF
-    assert "60000" in value.evidence[0].raw
+    assert "1000" in value.evidence[0].raw
 
 
 @pytest.mark.parametrize("text", [

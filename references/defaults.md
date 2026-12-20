@@ -15,11 +15,11 @@
 | `axios-retry.methods` | `GET,HEAD,OPTIONS,PUT,DELETE` | methods | corroborated | 这是默认 5xx 分支的幂等方法范围；默认网络错误分支也可能重试 POST 等其他方法 |
 | `axios-retry.exponentialDelay.base` | `100` | ms | corroborated | 已核对 4.5.0：`2^retryCount × 100ms`，含 0–20% 抖动，另遵守 Retry-After |
 | `openfeign.retryer` | `1` | count | corroborated | Spring Cloud OpenFeign 默认 `Retryer.NEVER_RETRY` |
-| `feign.options.connect` | `10000` | ms | unverified | `feign.Request.Options` 默认建连超时 |
-| `feign.options.read` | `60000` | ms | unverified | `feign.Request.Options` 默认读超时 |
-| `feign.retryer-default.period` | `100` | ms | unverified | `Retryer.Default()` 起始退避 |
-| `feign.retryer-default.maxPeriod` | `1000` | ms | unverified | `Retryer.Default()` 最大退避 |
-| `feign.retryer-default.maxAttempts` | `5` | count | unverified | `Retryer.Default()` 含首次调用 |
+| `feign.options.connect` | `10000` | ms | corroborated | `feign.Request.Options()` 默认建连超时（已核实 `feign-core:13.2.1`） |
+| `feign.options.read` | `60000` | ms | corroborated | `feign.Request.Options()` 默认读超时（已核实 `feign-core:13.2.1`） |
+| `feign.retryer-default.period` | `100` | ms | corroborated | `Retryer.Default()` 起始退避（已核实 `feign-core:13.2.1`） |
+| `feign.retryer-default.maxPeriod` | `1000` | ms | corroborated | `Retryer.Default()` 最大退避（已核实 `feign-core:13.2.1`） |
+| `feign.retryer-default.maxAttempts` | `5` | count | corroborated | `Retryer.Default()` 含首次调用（已核实 `feign-core:13.2.1`） |
 | `resilience4j.retry.max-attempts` | `3` | count | corroborated | 含首次调用 |
 | `resilience4j.retry.wait-duration` | `500` | ms | corroborated | 固定退避默认 500ms |
 | `resilience4j.retry.exponential-backoff-multiplier` | `2` | factor | unverified | 指数退避默认乘数 |
