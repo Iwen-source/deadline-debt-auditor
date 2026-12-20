@@ -68,3 +68,31 @@ jobs:
       - name: Resilience4j AOP 作用域对照
         shell: pwsh
         run: ./tests/integration/spring/run.ps1
+
+  posix-readme-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: 原生 POSIX bash 逐字执行 README 命令并校验退出码
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --cache-dir .cache/pip -r requirements.txt
+          ver="$(.venv/bin/python scripts/dda.py --version)"
+          echo "version: $ver"
+          [[ "$ver" == dda\ * ]]
+          set +e
+          .venv/bin/python scripts/dda.py scan tests/fixtures/fx-basic --deterministic --out .dda/demo
+          code_basic=$?
+          set -e
+          test "$code_basic" -eq 2
+          test -f .dda/demo/report.md
+          test -f .dda/demo/report.json
+          .venv/bin/python scripts/dda.py scan tests/fixtures/fx-healthy --out .dda/healthy
+          test -f .dda/healthy/report.md
+          test -f .dda/healthy/report.json
+
