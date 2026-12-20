@@ -169,3 +169,24 @@ spring:
     _write(repo_gap, "web/src/api.ts", "import axios from 'axios'\nconst api = axios.create({ baseURL: '/api', timeout: 5000 })\napi.get('/orders/1')\n")
     res_gap = run_scan(repo_gap, slo_ms=2500, deterministic=True)
     assert res_gap.solver_results and res_gap.solver_results[0].status == "INSUFFICIENT_EVIDENCE"
+
+
+def test_p1_6_resource_serial_sum_note_and_redis_lettuce_assumption(work_tmp):
+    repo = work_tmp / "res-assumptions"
+    _write(repo, "svc/src/main/resources/application.yml", """
+spring:
+  application: {name: svc}
+  datasource:
+    hikari: {connection-timeout: 500}
+  data:
+    redis:
+      host: localhost
+mybatis:
+  configuration:
+    default-statement-timeout: 1
+""")
+    res = run_scan(repo, deterministic=True)
+    assert "资源串行求和为上界假设(A4)" in res.markdown
+    redis_uw = [f for f in res.findings if f.rule == "UNBOUNDED_WAIT" and "redis" in f.message.lower()]
+    assert len(redis_uw) == 1
+    assert "Lettuce 默认 60s 假设" in redis_uw[0].message

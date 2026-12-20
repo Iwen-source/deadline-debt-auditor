@@ -235,6 +235,8 @@ def render_markdown(
                 notes.append(c.note)
             if chain_analysis_gaps(ctx, c):
                 notes.append("证据不足，不生成精确预算")
+            if any(len(ctx.graph.nodes[nid].resources) >= 2 for nid in c.nodes if nid in ctx.graph.nodes):
+                notes.append("资源串行求和为上界假设(A4)")
             wall_s = m.user_worst_wall.fmt() if m.user_worst_wall is not None else m.user_worst.fmt()
             lines.append(
                 f"| `{c.id}` | `{c.method_class}` | {p_str} | {m.user_worst.fmt()} | {wall_s} | "

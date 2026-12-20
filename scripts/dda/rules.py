@@ -168,13 +168,16 @@ def check_unbounded_wait(ctx: ScanContext, chains: list[Chain], metrics_map: dic
                 bad_parts.append(f"{pname}={tv.interval.fmt()}({tv.source.value})")
                 evs.extend(tv.evidence)
         if bad_parts:
+            redis_default_note = ""
+            if any(e.key == "redis.lettuce.timeout" for e in evs):
+                redis_default_note = "（按 Lettuce 默认 60s 假设，Redis 客户端未确认）"
             out.append(
                 Finding(
                     rule="UNBOUNDED_WAIT",
                     severity="MED",
                     certainty="DEFINITE",
                     edge_ids=[rid],
-                    message=f"资源 {res_node.name}: 存在无上限或过大默认等待 [{', '.join(bad_parts)}]",
+                    message=f"资源 {res_node.name}: 存在无上限或过大默认等待 [{', '.join(bad_parts)}]{redis_default_note}",
                     evidence=list(dict.fromkeys(evs)),
                     suggestion="为 MyBatis 配置 default-statement-timeout（注意单位为秒），并收紧 Hikari connection-timeout / Redis timeout。",
                 )
