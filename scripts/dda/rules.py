@@ -70,7 +70,8 @@ def check_budget_overflow(ctx: ScanContext, chains: list[Chain], metrics_map: di
             callee = ctx.graph.nodes[edge.callee]
             if callee.kind == "EXT":
                 continue
-            cert = compare_exceeds(em.callee_work, em.cap)
+            rcap = em.response_cap if em.response_cap is not None else em.cap
+            cert = compare_exceeds(em.callee_work, rcap)
             if not cert:
                 continue
             sev = "HIGH" if cert == "DEFINITE" else "MED"
@@ -85,7 +86,7 @@ def check_budget_overflow(ctx: ScanContext, chains: list[Chain], metrics_map: di
                     method_class=ch.method_class,
                     chain_ids=[ch.id],
                     message=(
-                        f"{caller.name} -> {callee.name}: 外层单次上限 {em.cap.fmt()} < "
+                        f"{caller.name} -> {callee.name}: 外层响应上限 {rcap.fmt()} < "
                         f"内层最坏工作时长 {em.callee_work.fmt()}（僵尸工作 {em.zombie.fmt()}）"
                     ),
                     evidence=evs,

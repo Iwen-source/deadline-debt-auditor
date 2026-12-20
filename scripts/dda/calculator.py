@@ -29,10 +29,17 @@ def _backoff_sum(rp: RetryPolicy, attempts: Interval) -> Interval:
     return Interval(lo_b.lo, hi_b.hi, prov)
 
 
-def edge_cap(edge: Edge) -> tuple[Interval, list[str], list[SourceKind]]:
-    """合成单次尝试上限 cap(e)，返回 (cap, trace说明, 叶子SourceKind列表)。"""
+def edge_caps(edge: Edge) -> tuple[Interval, Interval, Interval | None, list[str], list[SourceKind]]:
+    """合成双口径上限，返回 (wall_cap, response_cap, connect_cap, trace说明, 叶子SourceKind列表)。
+
+    - wall_cap: 单次尝试墙钟上界（connect 耗满后建连成功再耗满 read/response，取所有生效上限之 min）。
+    - response_cap: 慢服务端对齐上限（与 W(callee) 同一起点，不含 connect，用于僵尸与 BUDGET_OVERFLOW 判定）。
+    - connect_cap: 连不上场景单次建连等待上限（僵尸为 0）。
+    """
     tp = edge.timeout
-    caps: list[tuple[str, Interval]] = []
+    wall_caps: list[tuple[str, Interval]] = []
+    resp_caps: list[tuple[str, Interval]] = []
+    conn_cap: Interval | None = tp.connect.interval if tp.connect else None
     sources: list[SourceKind] = []
     notes: list[str] = []
 
@@ -45,37 +52,53 @@ def edge_cap(edge: Edge) -> tuple[Interval, list[str], list[SourceKind]]:
             sources.append(tp.read.source)
         cr = c + r
         lbl = tp.label or "connect+read"
-        caps.append((lbl, cr))
+        wall_caps.append((lbl, cr))
+        resp_caps.append(("read/response", r))
 
     if tp.total_per_attempt is not None:
         if tp.effective:
-            caps.append(("total_per_attempt", tp.total_per_attempt.interval))
+            wall_caps.append(("total_per_attempt", tp.total_per_attempt.interval))
+            resp_caps.append(("total_per_attempt", tp.total_per_attempt.interval))
             sources.append(tp.total_per_attempt.source)
         else:
             notes.append(f"忽略不生效的 TimeLimiter({tp.total_per_attempt.interval.fmt()}): {tp.ineffective_reason}")
 
     # 共享预算也约束任意一次尝试，但不能在下一次尝试时重新获得。
     if tp.total_deadline is not None:
-        caps.append(("共享总预算", tp.total_deadline.interval))
+        wall_caps.append(("共享总预算", tp.total_deadline.interval))
+        resp_caps.append(("共享总预算", tp.total_deadline.interval))
         sources.append(tp.total_deadline.source)
 
     for lbl, tv in edge.extra_caps:
-        caps.append((lbl, tv.interval))
+        wall_caps.append((lbl, tv.interval))
+        resp_caps.append((lbl, tv.interval))
         sources.append(tv.source)
 
-    if not caps:
-        return Interval.unbounded(), notes + ["无超时上限 -> ∞"], [SourceKind.UNBOUNDED]
+    if not wall_caps:
+        return Interval.unbounded(), Interval.unbounded(), conn_cap, notes + ["无超时上限 -> ∞"], [SourceKind.UNBOUNDED]
 
-    cur = caps[0][1]
-    parts = [f"{caps[0][0]}={caps[0][1].fmt()}"]
-    for lbl, iv in caps[1:]:
-        cur = cur.min(iv)
+    cur_wall = wall_caps[0][1]
+    parts = [f"{wall_caps[0][0]}={wall_caps[0][1].fmt()}"]
+    for lbl, iv in wall_caps[1:]:
+        cur_wall = cur_wall.min(iv)
         parts.append(f"{lbl}={iv.fmt()}")
     if len(parts) > 1:
-        notes.append(f"min({', '.join(parts)}) = {cur.fmt()}")
+        notes.append(f"wall=min({', '.join(parts)}) = {cur_wall.fmt()}")
     else:
         notes.append(parts[0])
-    return cur, notes, sources
+
+    cur_resp = resp_caps[0][1]
+    for _, iv in resp_caps[1:]:
+        cur_resp = cur_resp.min(iv)
+    if cur_resp != cur_wall:
+        notes.append(f"response_cap={cur_resp.fmt()}")
+    return cur_wall, cur_resp, conn_cap, notes, sources
+
+
+def edge_cap(edge: Edge) -> tuple[Interval, list[str], list[SourceKind]]:
+    """兼容接口：返回单次尝试墙钟上限 cap(e)。"""
+    wall_cap, _, _, notes, sources = edge_caps(edge)
+    return wall_cap, notes, sources
 
 
 def active_retries(edge: Edge, mc: str) -> list[RetryPolicy]:
@@ -136,6 +159,7 @@ def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
         callee_w, rt, rs = compute_node_resources(tail, graph)
         leaf_sources.extend(rs)
         trace.append(f"W({tail.name}) = {' + '.join(rt) if rt else '0 ms'} = {callee_w.fmt()}")
+    callee_w_aligned = callee_w
 
     edge_metrics_rev: list[EdgeMetrics] = []
     amp = Interval.ONE
@@ -148,7 +172,7 @@ def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
         caller = graph.nodes[edge.caller]
         callee = graph.nodes[edge.callee]
 
-        cap, cap_notes, cap_srcs = edge_cap(edge)
+        cap, resp_cap, conn_cap, cap_notes, cap_srcs = edge_caps(edge)
         leaf_sources.extend(cap_srcs)
         unmodeled_leaf = (
             idx == len(chain.edges) - 1
@@ -157,21 +181,23 @@ def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
             and callee.local_ms.hi == 0
         )
         if unmodeled_leaf:
-            attempt = cap
+            attempt_aligned = resp_cap
+            attempt_wall = cap
             cap_notes.append("叶服务无内部耗时配置，按 A1 慢失败取 cap")
         else:
-            attempt = cap.min(callee_w)
+            attempt_aligned = resp_cap.min(callee_w_aligned)
+            c_iv = conn_cap if conn_cap is not None else Interval.ZERO
+            attempt_wall = cap.min(c_iv + resp_cap.min(callee_w))
 
         # 按内→外套用同一边上的所有生效重试机制
         rps = active_retries(edge, chain.method_class)
-        obs = attempt
+        obs = attempt_aligned
+        obs_wall = attempt_wall
         total_attempts = Interval.ONE
         total_backoff = Interval.ZERO
         min_first_backoff = Interval.ZERO
 
-        if not rps:
-            obs = attempt
-        else:
+        if rps:
             for i, rp in enumerate(rps):
                 leaf_sources.append(rp.source)
                 n_iv = rp.attempts
@@ -181,43 +207,50 @@ def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
                 # 外层等待总退避 = 外层自身退避 + 外层每次尝试触发的内层退避
                 total_backoff = n_iv.mul(total_backoff) + b_iv
                 obs = n_iv.mul(obs) + b_iv
+                obs_wall = n_iv.mul(obs_wall) + b_iv
                 total_attempts = total_attempts.mul(n_iv)
 
         if edge.timeout.total_deadline is not None:
             deadline = edge.timeout.total_deadline.interval
             obs = obs.min(deadline)
+            obs_wall = obs_wall.min(deadline)
             if total_attempts.hi > 1:
                 # 最大配置次数可能在共享预算耗尽前无法全部执行。
                 total_attempts = Interval(1.0, total_attempts.hi, total_attempts.prov)
             cap_notes.append(f"所有重试及退避共享 {deadline.fmt()}，N 为潜在次数上界")
 
-        zombie = callee_w.zombie_over(cap)
+        zombie = callee_w.zombie_over(resp_cap)
         if total_attempts.hi <= 1:
             conc = Interval.ONE
         else:
-            denom = cap + min_first_backoff
+            denom = resp_cap + min_first_backoff
             conc = callee_w.ceil_div(denom).min(total_attempts).max(Interval.ONE)
 
         amp = amp.mul(total_attempts)
         max_zombie = max_zombie.max(zombie)
 
+        wall_part = f", Obs(墙钟上界)={obs_wall.fmt()}" if obs_wall != obs else ""
         trace.append(
             f"边 {caller.name}->{callee.name} [{chain.method_class}]: "
-            f"cap={cap.fmt()} ({'; '.join(cap_notes)}), "
+            f"resp_cap={resp_cap.fmt()}, cap_wall={cap.fmt()} ({'; '.join(cap_notes)}), "
             f"N={total_attempts.fmt('')}, B={total_backoff.fmt()}, "
-            f"Obs={obs.fmt()}, Z={zombie.fmt()}"
+            f"Obs(对齐)={obs.fmt()}{wall_part}, Z={zombie.fmt()}"
         )
 
         edge_metrics_rev.append(
-            EdgeMetrics(eid, cap, total_attempts, total_backoff, obs, callee_w, zombie, conc)
+            EdgeMetrics(
+                eid, cap, total_attempts, total_backoff, obs, callee_w, zombie, conc,
+                response_cap=resp_cap, observed_wall=obs_wall, connect_cap=conn_cap,
+            )
         )
 
         # 若 caller 不是整条链的起点，算 W(caller) 供上一跳使用
         if idx > 0:
             cw, rt, rs = compute_node_resources(caller, graph)
             leaf_sources.extend(rs)
-            callee_w = cw + obs
-            parts = (rt + [f"Obs({caller.name}->{callee.name})={obs.fmt()}"])
+            callee_w = cw + obs_wall
+            callee_w_aligned = cw + obs
+            parts = (rt + [f"Obs_wall({caller.name}->{callee.name})={obs_wall.fmt()}"])
             trace.append(f"W({caller.name}) = {' + '.join(parts)} = {callee_w.fmt()}")
         else:
             # 入口：若起点是 SVC（无 FE/GW），加上起点本地与资源耗时；若起点是 FE 或 GW，用户感知为 Obs(首边)
@@ -225,12 +258,21 @@ def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
                 cw, rt, rs = compute_node_resources(caller, graph)
                 leaf_sources.extend(rs)
                 user_worst = cw + obs
+                user_worst_wall = cw + obs_wall
             else:
                 user_worst = obs
+                user_worst_wall = obs_wall
 
     edge_metrics = list(reversed(edge_metrics_rev))
-    trace.append(f"模型耗时上界 = {user_worst.fmt()}, 潜在尝试放大 = {amp.fmt('x')}, 取消未传播时剩余工作 = {max_zombie.fmt()}")
-    return ChainMetrics(chain.id, user_worst, amp, edge_metrics, max_zombie, _completeness(leaf_sources), trace)
+    wall_summary = f", 墙钟上界 = {user_worst_wall.fmt()}" if user_worst_wall != user_worst else ""
+    trace.append(
+        f"模型耗时(对齐) = {user_worst.fmt()}{wall_summary}, "
+        f"潜在尝试放大 = {amp.fmt('x')}, 取消未传播时剩余工作 = {max_zombie.fmt()}"
+    )
+    return ChainMetrics(
+        chain.id, user_worst, amp, edge_metrics, max_zombie, _completeness(leaf_sources), trace,
+        user_worst_wall=user_worst_wall,
+    )
 
 
 def _completeness(sources: list[SourceKind]) -> float:

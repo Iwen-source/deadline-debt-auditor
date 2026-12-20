@@ -30,17 +30,19 @@ def test_e2e_fx_basic(work_tmp):
     metrics = {m["chain_id"]: m for m in data["metrics"]}
 
     m_idem = metrics[by_mc["IDEMPOTENT"]]
-    assert m_idem["user_worst"] == {"lo": 8000, "hi": 10000}
+    assert m_idem["user_worst"] == {"lo": 6000, "hi": 10000}
+    assert m_idem["user_worst_wall"] == {"lo": 8000, "hi": 10000}
     assert m_idem["amplification"] == {"lo": 3, "hi": 6}
     gw_edge = next(e for e in m_idem["edges"] if "gw:gateway->svc:order-service" in e["edge_id"])
     prod_edge = next(e for e in m_idem["edges"] if "svc:order-service->svc:product-service" in e["edge_id"])
-    assert gw_edge["zombie"] == {"lo": 1500, "hi": 1500}
+    assert gw_edge["zombie"] == {"lo": 2500, "hi": 2500}
     # 未配置 SQL 超时由驱动决定，不能把未核实默认值当成确定的无限耗时。
     assert prod_edge["zombie"]["hi"] == "inf"
 
     m_non = metrics[by_mc["NON_IDEMPOTENT"]]
     # axios-retry 默认网络错误可覆盖 POST；Retry-After 未知，整体仍受前端共享预算约束。
-    assert m_non["user_worst"] == {"lo": 8000, "hi": 10000}
+    assert m_non["user_worst"] == {"lo": 6000, "hi": 10000}
+    assert m_non["user_worst_wall"] == {"lo": 8000, "hi": 10000}
     assert m_non["amplification"] == {"lo": 3, "hi": 6}
 
     f_rules = {f["rule"] for f in data["findings"]}

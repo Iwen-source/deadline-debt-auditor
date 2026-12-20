@@ -219,8 +219,8 @@ def render_markdown(
     if not chains:
         lines.append("_未发现任何调用链。_")
     else:
-        lines.append("| 链 ID | 方法类 | 候选路径 | 模型耗时 | 潜在重试放大 | 剩余工作估算 | 字段已知比例 | 备注 |")
-        lines.append("|---|---|---|---|---|---|---|---|")
+        lines.append("| 链 ID | 方法类 | 候选路径 | 模型耗时(对齐) | 墙钟上界 | 潜在重试放大 | 剩余工作估算 | 字段已知比例 | 备注 |")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
         for c in ranked:
             m = metrics_map[c.id]
             p_str = " → ".join(ctx.graph.nodes[n].name for n in c.nodes)
@@ -235,8 +235,9 @@ def render_markdown(
                 notes.append(c.note)
             if chain_analysis_gaps(ctx, c):
                 notes.append("证据不足，不生成精确预算")
+            wall_s = m.user_worst_wall.fmt() if m.user_worst_wall is not None else m.user_worst.fmt()
             lines.append(
-                f"| `{c.id}` | `{c.method_class}` | {p_str} | {m.user_worst.fmt()} | "
+                f"| `{c.id}` | `{c.method_class}` | {p_str} | {m.user_worst.fmt()} | {wall_s} | "
                 f"{m.amplification.fmt('x')} | {m.max_zombie.fmt()} | {int(m.completeness * 100)}% | {'; '.join(notes)} |"
             )
     lines.append("")
@@ -253,16 +254,23 @@ def render_markdown(
             for gap in chain_analysis_gaps(ctx, c):
                 lines.append(f"- **待核查**：{gap}")
             if m.edges:
-                lines.append("| 跳 (Caller → Callee) | 单次上限 cap | 尝试 N | 退避 B | 调用方观察 Obs | 被调方工作 W | 僵尸时长 Z | 并发重复 C | 证据 |")
+                lines.append("| 跳 (Caller → Callee) | 响应上限 / 墙钟上限 | 尝试 N | 退避 B | 调用方观察 Obs(对齐 / 墙钟上界) | 被调方工作 W | 僵尸时长 Z | 并发重复 C | 证据 |")
                 lines.append("|---|---|---|---|---|---|---|---|---|")
                 for em in m.edges:
                     ed = ctx.graph.edges[em.edge_id]
                     caller = ctx.graph.nodes[ed.caller].name
                     callee = ctx.graph.nodes[ed.callee].name
                     evs = _short_evs(ed)
+                    rcap_s = em.response_cap.fmt() if em.response_cap is not None else em.cap.fmt()
+                    cap_disp = f"{rcap_s} / {em.cap.fmt()}" if em.response_cap is not None and em.response_cap != em.cap else em.cap.fmt()
+                    obs_disp = (
+                        f"{em.observed.fmt()} / {em.observed_wall.fmt()}"
+                        if em.observed_wall is not None and em.observed_wall != em.observed
+                        else em.observed.fmt()
+                    )
                     lines.append(
-                        f"| {caller} → {callee} (`{ed.client_name}`) | {em.cap.fmt()} | {em.attempts.fmt('')} | "
-                        f"{em.backoff_total.fmt()} | {em.observed.fmt()} | {em.callee_work.fmt()} | "
+                        f"| {caller} → {callee} (`{ed.client_name}`) | {cap_disp} | {em.attempts.fmt('')} | "
+                        f"{em.backoff_total.fmt()} | {obs_disp} | {em.callee_work.fmt()} | "
                         f"{em.zombie.fmt()} | {em.concurrent_dup.fmt('')} | {evs} |"
                     )
                 lines.append("")

@@ -10,32 +10,39 @@
 
 Maven 模块和运行服务分别索引。共享 Feign 根据依赖可见性、注册、注入和接收者调用关联到实际使用方；全限定类型名只在该使用方可见范围内判定冲突。未知目标不自动连接第一个网关或唯一服务。前端到网关按请求方法/路径匹配，重叠路由、未支持谓词保留候选及缺口。
 
-## 嵌套等待与共享预算
+## 嵌套等待、双口径拆分与共享预算
 
-调用层是嵌套等待关系。本模型的单次等待取已识别上限与被调方工作估算的较小值，不把前端、网关和 Feign 的超时简单串行相加。
+调用层是嵌套等待关系。本模型把**慢服务端对齐口径**与**墙钟上界口径**拆开计算并分别呈现，避免将建连超时（`connect`）重复计入与被调方工作时长 `W(callee)` 的对齐比较：
+
+- **慢服务端对齐口径（僵尸时长与 `BUDGET_OVERFLOW` 判定使用）**：被调方在 TCP 建连完成后才开始执行 `W(callee)`，`connect_actual` 未知时按 ≈0 处理。响应上限 `response_cap(e)` 不含 `connect`，僵尸时长与预算溢出均按 `W(callee)` 与 `response_cap(e)` 对齐比较。
+- **墙钟上界口径（单次尝试最坏等待使用）**：建连接近耗满 `connect` 后成功、随后响应耗满 `read/response` 的最坏墙钟耗时，`cap_wall(e) = min(connect + read, ...)`。
+- **连不上场景（单独标注）**：建连耗满 `connect_cap(e)` 即失败，服务端未收到请求，僵尸工作为 `0`。
+
+> **与旧口径的差异说明**：旧版本将 `cap = connect + read` 直接用于 `zombie = max(0, W − cap)` 与 `W > cap` 判定，导致僵尸系统性低估 `connect` 时长，且当 `W` 落在 `(read, connect + read]`（或网关未配 `connect` 落到默认 30s）时漏报 `BUDGET_OVERFLOW`。现改为双口径拆分，禁止混用。
 
 ```text
-cap(e)       = min(所有已识别且生效的单次上限、共享总预算)
-               Feign / Ribbon: connect + read
-               Gateway: connect + response
-               生效的 TimeLimiter / Hystrix: 对应超时
-               axios: timeout（显式 0 表示未设有限上限）
+response_cap(e) = min(read/response, 生效的 total_per_attempt / extra_caps, 共享总预算)
+cap_wall(e)     = min(connect + read/response, 生效的 total_per_attempt / extra_caps, 共享总预算)
+                  axios: timeout（显式 0 表示未设有限上限；无独立 connect）
 
-attempt(e)   = cap(e)                    # 无内部耗时输入的叶服务，按慢失败假设
-             = min(cap(e), W(callee))    # 其他情况
+attempt_aligned(e) = response_cap(e)                              # 无内部耗时输入的叶服务，按 A1 慢失败
+                   = min(response_cap(e), W_aligned(callee))      # 其他情况
+attempt_wall(e)    = cap_wall(e)                                  # 无内部耗时输入的叶服务
+                   = min(cap_wall(e), connect + min(response_cap(e), W_wall(callee)))
 
-obs_0        = attempt(e)
-obs_k        = N_k × obs_(k-1) + B_k    # 同一候选作用域上的已应用策略，从内向外
-Obs(e)       = min(obs_final, deadline)  # 存在共享总预算时
+obs_k              = N_k × obs_(k-1) + B_k                        # 对齐口径与墙钟口径分别从内向外展开
+Obs(e)             = min(obs_aligned_final, deadline)             # 慢服务端对齐口径（connect_actual ≈ 0）
+Obs_wall(e)        = min(obs_wall_final, deadline)                # 墙钟上界口径
 
-W(DB)        = hikari_wait + statement_timeout
-W(Redis)     = redis_command_timeout
-W(SVC)       = local_ms + Σ ops(resource) × W(resource) + Obs(下一跳)
+W(DB)              = hikari_wait + statement_timeout
+W(Redis)           = redis_command_timeout
+W_wall(SVC)        = local_ms + Σ ops(resource) × W(resource) + Obs_wall(下一跳)
+W_aligned(SVC)     = local_ms + Σ ops(resource) × W(resource) + Obs(下一跳)
 
-模型耗时     = Obs(入口边)
-             # 直接从 SVC 起算时，另加入入口服务本地与资源耗时
-潜在放大     = Π N(e)
-剩余工作估算 = max(0, W(callee) − cap(e))  # 假设取消未传播
+模型耗时(对齐)     = Obs(入口边)                                  # 直接从 SVC 起算时另加入口服务本地与资源耗时
+墙钟上界           = Obs_wall(入口边)
+潜在放大           = Π N(e)
+剩余工作估算(僵尸) = max(0, W_wall(callee) − response_cap(e))     # 假设取消未传播；BUDGET_OVERFLOW 判 W_wall(callee) > response_cap(e)
 ```
 
 axios-retry 的 `shouldResetTimeout` 默认 false，所有尝试和退避共享 timeout；true 表示每次尝试重置。共享 deadline 下，实际可执行尝试次数取决于耗时和错误条件，模型保留潜在次数区间，不声称乘积一定发生。动态 reset 设置和混合自定义拦截器会提示未解析。

@@ -235,12 +235,22 @@ class EdgeMetrics:
     callee_work: Interval
     zombie: Interval
     concurrent_dup: Interval
+    response_cap: Interval | None = None
+    observed_wall: Interval | None = None
+    connect_cap: Interval | None = None
 
     def to_json(self) -> dict:
-        return {"edge_id": self.edge_id, "cap": self.cap.to_json(), "attempts": self.attempts.to_json(),
-                "backoff_total": self.backoff_total.to_json(), "observed": self.observed.to_json(),
-                "callee_work": self.callee_work.to_json(), "zombie": self.zombie.to_json(),
-                "concurrent_dup": self.concurrent_dup.to_json()}
+        d = {"edge_id": self.edge_id, "cap": self.cap.to_json(), "attempts": self.attempts.to_json(),
+             "backoff_total": self.backoff_total.to_json(), "observed": self.observed.to_json(),
+             "callee_work": self.callee_work.to_json(), "zombie": self.zombie.to_json(),
+             "concurrent_dup": self.concurrent_dup.to_json()}
+        if self.response_cap is not None:
+            d["response_cap"] = self.response_cap.to_json()
+        if self.observed_wall is not None:
+            d["observed_wall"] = self.observed_wall.to_json()
+        if self.connect_cap is not None:
+            d["connect_cap"] = self.connect_cap.to_json()
+        return d
 
 
 @dataclass
@@ -252,12 +262,16 @@ class ChainMetrics:
     max_zombie: Interval
     completeness: float
     formula_trace: list[str]
+    user_worst_wall: Interval | None = None
 
     def to_json(self) -> dict:
-        return {"chain_id": self.chain_id, "user_worst": self.user_worst.to_json(),
-                "amplification": self.amplification.to_json(), "max_zombie": self.max_zombie.to_json(),
-                "completeness": round(self.completeness, 3),
-                "edges": [e.to_json() for e in self.edges], "formula_trace": self.formula_trace}
+        d = {"chain_id": self.chain_id, "user_worst": self.user_worst.to_json(),
+             "amplification": self.amplification.to_json(), "max_zombie": self.max_zombie.to_json(),
+             "completeness": round(self.completeness, 3),
+             "edges": [e.to_json() for e in self.edges], "formula_trace": self.formula_trace}
+        if self.user_worst_wall is not None:
+            d["user_worst_wall"] = self.user_worst_wall.to_json()
+        return d
 
 
 SEVERITY_ORDER = {"INFO": 0, "LOW": 1, "MED": 2, "HIGH": 3}

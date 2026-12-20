@@ -9,7 +9,7 @@ spring:
         config:
           default:
             connect-timeout: 300
-            read-timeout: 1500
+            read-timeout: 1800
 resilience4j:
   retry:
     instances:
