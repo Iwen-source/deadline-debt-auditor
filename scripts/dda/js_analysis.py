@@ -160,9 +160,11 @@ class FrontendAnalyzer:
         self.call_scopes = []
         self.call_evidence = []
         self.policies = []
+        self.callback_retry_hooks = []
         self.context_gaps = []
         self.records = {}
         self.record_instances = {}
+        self.request_count = 0
         self.steps = 0
         self.default_instances = {}
         self.aliases = self._aliases()
@@ -585,9 +587,10 @@ class FrontendAnalyzer:
             return result
         if typ == "try_statement":
             handler = child(n, "handler")
-            # 同一高阶回调在 try/catch 各调用一次，按一个有条件重试作用域记录。
+            # 只有 try/catch 均调用同一高阶回调（且该回调本身发起请求、非不同参数降级）时，
+            # 才仅对该回调的调用点挂载 callback-retry，避免普通 try/catch 本地降级/UI helper 误报。
             body = child(n, "body")
-            callback_names = []
+            try_calls: dict[str, set[str]] = {}
             if handler:
                 for c in descendants(body):
                     if c.type == "call_expression":
@@ -596,21 +599,34 @@ class FrontendAnalyzer:
                         if target.type == "identifier" and isinstance(
                             env.get(name), Function
                         ):
-                            callback_names.append(name)
-            repeated = [
-                name
-                for name in callback_names
-                if any(
-                    c.type == "call_expression"
-                    and mod.text(child(c, "function")) == name
-                    for c in descendants(handler)
-                )
-            ]
+                            args_text = mod.text(child(c, "arguments")).strip()
+                            try_calls.setdefault(name, set()).add(args_text)
+            repeated = set()
+            if handler and try_calls:
+                catch_calls: dict[str, set[str]] = {}
+                for c in descendants(handler):
+                    if c.type == "call_expression":
+                        target = child(c, "function")
+                        name = mod.text(target)
+                        if target.type == "identifier" and name in try_calls:
+                            args_text = mod.text(child(c, "arguments")).strip()
+                            catch_calls.setdefault(name, set()).add(args_text)
+                for name, c_args in catch_calls.items():
+                    t_args = try_calls[name]
+                    # 同一回调以相同参数（或均无参）重调才视为重试；明显不同参数视为降级调用
+                    if t_args & c_args:
+                        repeated.add(name)
             if repeated:
                 rp = self.retry_policy(2, handler, env, mod, "callback-retry")
-                self.policies.append(rp)
+                state = {"triggered": False}
+                self.callback_retry_hooks.append((repeated, rp, state))
                 result = self.statement(body, env, mod)
-                self.policies.pop()
+                self.callback_retry_hooks.pop()
+                if state["triggered"]:
+                    return result
+                local = Env(env)
+                local[mod.text(child(handler, "parameter"))] = UNKNOWN
+                self.statement(child(handler, "body"), local, mod)
                 return result
             result = self.statement(body, env, mod)
             if handler:
@@ -941,6 +957,27 @@ class FrontendAnalyzer:
                 )
             return UNKNOWN
         if isinstance(target, Function):
+            matched_hook = None
+            if fn.type == "identifier" and self.callback_retry_hooks:
+                for hook in reversed(self.callback_retry_hooks):
+                    if text in hook[0]:
+                        matched_hook = hook
+                        break
+            if matched_hook is not None:
+                before_reqs = self.request_count
+                self.policies.append(matched_hook[1])
+                try:
+                    res = self.invoke(
+                        target,
+                        args,
+                        self.source_identity(mod, n),
+                        self.evidence(mod, n, "wrapper invocation"),
+                    )
+                finally:
+                    self.policies.pop()
+                if self.request_count > before_reqs:
+                    matched_hook[2]["triggered"] = True
+                return res
             return self.invoke(
                 target,
                 args,
@@ -1142,6 +1179,29 @@ class FrontendAnalyzer:
                 mod, n, "DYNAMIC_RETRY", "循环缺少成功后停止的结构，不能证明为失败重试"
             )
             return None
+        # for...of / for...in 遍历候选列表（如候选 ID、多地址故障转移），每个元素只尝试一次，
+        # 不是对同一请求的失败重试；除非循环变量仅用于 catch 退避等待而不传入 try 请求。
+        if n.type == "for_in_statement":
+            left_node = child(n, "left")
+            iter_vars = {
+                mod.text(x)
+                for x in (descendants(left_node) if left_node else [])
+                if x.type == "identifier"
+            }
+            used_in_try = any(
+                x.type == "identifier" and mod.text(x) in iter_vars
+                for x in descendants(success_body)
+            )
+            used_in_catch_await = any(
+                c.type == "await_expression"
+                and any(
+                    x.type == "identifier" and mod.text(x) in iter_vars
+                    for x in descendants(c)
+                )
+                for c in descendants(handler)
+            )
+            if used_in_try or not used_in_catch_await:
+                return None
         count = None
         condition = child(n, "condition")
         if condition and condition.type == "binary_expression":
@@ -1169,6 +1229,27 @@ class FrontendAnalyzer:
                 and op in ("<", "<=")
             ):
                 count = max(1, int(limit - start + (1 if op == "<=" else 0)))
+            # 下标遍历候选数组（如 for (let i = 0; i < list.length; i++) { try { api(list[i]) } catch {} }）
+            # 若 catch 无任何重试条件或等待，且循环变量被用于下标访问，视为候选遍历而非失败重试。
+            if same_counter and left and left.type == "identifier":
+                idx_name = mod.text(left)
+                indexed_in_try = any(
+                    x.type == "subscript_expression"
+                    and any(
+                        t.type == "identifier" and mod.text(t) == idx_name
+                        for t in descendants(child(x, "index") or x)
+                    )
+                    for x in descendants(success_body)
+                )
+                catch_has_retry_signal = any(
+                    x.type in ("if_statement", "await_expression")
+                    for x in descendants(handler)
+                )
+                if indexed_in_try and not catch_has_retry_signal:
+                    return None
+        handler_body = child(handler, "body")
+        if count is None and (not handler_body or not handler_body.named_children):
+            return None
         return self.retry_policy(count, handler, env, mod, "loop-retry")
 
     def timeout(self, value, ev):
@@ -1251,6 +1332,23 @@ class FrontendAnalyzer:
             return svc.node_id, "FE_GW" if svc.is_gateway else "FE_SVC", "RESOLVED"
         if len(candidates) > 1:
             status = "AMBIGUOUS"
+        # 相对路径（如 /api/v1/auth-service/login）在未配置 frontend_targets 时，
+        # 尝试匹配仓内 Spring Cloud Gateway 路由表中的具体 Path 谓词（不匹配过宽的 /** 根通配）。
+        if (
+            status == "UNKNOWN"
+            and isinstance(url, str)
+            and url.startswith("/")
+            and not (parsed and parsed.hostname)
+        ):
+            clean_path = url.split("?", 1)[0].split("#", 1)[0]
+            gw_hits = self._match_gateway_routes(clean_path)
+            if len(gw_hits) == 1:
+                gw_nid, route_ev = next(iter(gw_hits.items()))
+                if route_ev is not None:
+                    self.binding_evidence.append(route_ev)
+                return gw_nid, "FE_GW", "INFERRED"
+            if len(gw_hits) > 1:
+                status = "AMBIGUOUS"
         origin = (
             f"{parsed.scheme}://{parsed.netloc}"
             if parsed and parsed.hostname
@@ -1267,17 +1365,74 @@ class FrontendAnalyzer:
                 ),
             )
         )
+        if status == "AMBIGUOUS":
+            msg = f"前端目标 {origin} 匹配到多个候选服务，无法唯一关联；请在 .dda.yml 的 frontend_targets.{self.app.name} 中显式指定目标服务"
+        elif isinstance(url, str) and url.startswith("/"):
+            clean_path = url.split("?", 1)[0].split("#", 1)[0]
+            segs = [s for s in clean_path.split("/") if s]
+            suggested_prefix = "/" + segs[0] if segs else "/"
+            has_vite = any(
+                (self.app.path / name).exists()
+                for name in ("vite.config.ts", "vite.config.js", "vite.config.mjs")
+            )
+            dev_hint = "（或开发联调时传入 --frontend-mode development 读取 vite.config 代理）" if has_vite else ""
+            msg = (
+                f"前端相对路径 {clean_path} 未匹配仓内网关路由表，无法关联目标服务；"
+                f"请在 .dda.yml 中配置 frontend_targets.{self.app.name}.{suggested_prefix}: <服务名>{dev_hint}"
+            )
+        else:
+            msg = f"前端目标 {origin} 无法唯一关联仓内服务（动态或外部地址）；若指向仓内服务，请在 .dda.yml 的 frontend_targets.{self.app.name} 中显式映射"
         self.ctx.unresolved.append(
             Unresolved(
                 "AMBIGUOUS_TARGET" if status == "AMBIGUOUS" else "UNMATCHED",
-                f"前端目标 {origin} 无法唯一关联仓内服务",
+                msg,
                 [ev],
                 nid,
             )
         )
         return nid, "FE_SVC", status
 
+    def _match_gateway_routes(self, clean_path: str) -> dict[str, Evidence | None]:
+        """按仓内 Gateway 路由表的具体 Path 谓词匹配相对路径；拒绝 /** 或 / 根通配。"""
+        from .chains import _path_matches
+
+        matched: dict[str, Evidence | None] = {}
+        for edge in self.ctx.graph.edges.values():
+            if edge.kind != "GW_SVC":
+                continue
+            for ep in edge.endpoints:
+                pattern = (ep.path or "").strip()
+                if not pattern or pattern in ("/", "/*", "/**"):
+                    continue
+                # 至少包含一个非通配路径段，防止把任意路径盲目绑到网关
+                concrete_segs = [
+                    seg for seg in pattern.split("/")
+                    if seg and not any(ch in seg for ch in ("*", "?", "{", "}"))
+                ]
+                if not concrete_segs:
+                    continue
+                if _path_matches(pattern, clean_path):
+                    if edge.caller not in matched:
+                        base_ev = edge.evidence[0] if edge.evidence else None
+                        route_ev = (
+                            self.ctx.ev(
+                                Evidence(
+                                    base_ev.file,
+                                    base_ev.line,
+                                    "gateway_route_match",
+                                    f"Path={pattern} -> {edge.caller}",
+                                    "由仓内网关路由表 Path 谓词唯一匹配（若生产反代改写路径，请在 .dda.yml frontend_targets 覆盖）",
+                                )
+                            )
+                            if base_ev
+                            else None
+                        )
+                        matched[edge.caller] = route_ev
+                    break
+        return matched
+
     def request(self, inst, url, method, config, node, mod):
+        self.request_count += 1
         inst.used = True
         config = config if isinstance(config, dict) else {"*": UNKNOWN}
         merged = dict(inst.config)

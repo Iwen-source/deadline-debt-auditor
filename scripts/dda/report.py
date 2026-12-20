@@ -69,7 +69,8 @@ def compute_coverage(ctx: ScanContext) -> dict:
         "parse_errors": sum(u.kind == "PARSE_ERROR" for u in ctx.unresolved),
         "framework_defaults": sum(e.file == "defaults.json" for e in ctx.evidence.values()),
         "unverified_defaults": sum(e.file == "defaults.json" and "未核实" in e.note for e in ctx.evidence.values()),
-        "unknown_bindings": sum(e.binding_status != "RESOLVED" for e in edges),
+        "unknown_bindings": sum(e.binding_status in ("UNKNOWN", "AMBIGUOUS") for e in edges),
+        "inferred_bindings": sum(e.binding_status == "INFERRED" for e in edges),
         "unknown_retry_scopes": sum(e.retry_status != "KNOWN" for e in edges),
         "frontend_requests": dict(ctx.frontend_stats),
     }
@@ -90,7 +91,7 @@ def build_json_report(
     cov = compute_coverage(ctx)
     cov["truncated_chains"] = truncated_chains
     data: dict = {
-        "schema_version": "1.3",
+        "schema_version": "1.4",
         "tool_version": __version__,
         "parser_version": ctx.cfg.get('_parser_version'),
         "repo": "." if deterministic else ctx.root.as_posix(),
@@ -173,7 +174,10 @@ def render_markdown(
         lines.append(f"- **路径截断**: 达到枚举预算，至少省略 `{truncated_chains}` 个候选或待展开分支")
     lines.append(f"- **输入质量**: 解析错误 `{cov['parse_errors']}` 项 | 默认值来源 `{cov['framework_defaults']}` 项 "
                  f"（未核实 `{cov['unverified_defaults']}` 项）")
-    lines.append(f"- **关联质量**: 未确定目标 `{cov['unknown_bindings']}` 条 | 未确定重试作用域 `{cov['unknown_retry_scopes']}` 条")
+    lines.append(
+        f"- **关联质量**: 未确定目标 `{cov['unknown_bindings']}` 条 | 路由表推断目标 `{cov['inferred_bindings']}` 条 | "
+        f"未确定重试作用域 `{cov['unknown_retry_scopes']}` 条"
+    )
     if ctx.frontend_stats:
         counts = " | ".join(f"{key} `{value}`" for key, value in sorted(ctx.frontend_stats.items()))
         lines.append(f"- **前端请求盘点**: {counts}；这是静态发现数量，不是业务覆盖率。")
@@ -301,8 +305,8 @@ def render_markdown(
             cert_tag = " [可能]" if f.certainty == "POSSIBLE" else ""
             ev_locs = ", ".join(dict.fromkeys(e.loc for e in f.evidence if e.file)) or "无文件位置"
             lines.append(f"- **[{f.severity}] `{f.rule}`{cert_tag}**：{f.message}")
-            if not f.gate_eligible:
-                lines.append("  - 为什么不确定 / 需确认什么：证据不完整（存在未解析项、未核实默认值或条件性重试），此项不触发阻断；请结合下方待核查项与源码位置核对实际运行时配置或补充 `.dda.yml`。")
+            if not f.gate_eligible or f.certainty == "POSSIBLE":
+                lines.append("  - 为什么不确定 / 需确认什么：证据不完整（存在未解析项、网关路由推断绑定、未核实默认值或条件性重试），此项不触发阻断；请结合下方待核查项与源码位置核对实际运行时配置或补充 `.dda.yml`。")
             for assumption in f.assumptions:
                 lines.append(f"  - 待核查：{assumption}")
             lines.append(f"  - 证据：`{ev_locs}`" + (f" | 关联链：{', '.join(f'`{c}`' for c in f.chain_ids[:6])}" if f.chain_ids else ""))
@@ -354,6 +358,37 @@ def render_markdown(
             lines.append(f"- **[{u.kind}]** {u.message}{loc_s}")
         for ov in ctx.frontend_overrides:
             lines.append(f"- **[FRONTEND_OVERRIDE]** 前端单次请求覆盖了 timeout：`{ov.raw}` (`{ov.loc}`)")
+        # 聚合未匹配的前端相对路径，生成可直接复制的 .dda.yml frontend_targets 引导片段
+        unmatched_prefixes: dict[str, set[str]] = {}
+        for edge in ctx.graph.edges.values():
+            if edge.kind not in ("FE_GW", "FE_SVC") or edge.binding_status not in ("UNKNOWN", "AMBIGUOUS"):
+                continue
+            caller_node = ctx.graph.nodes.get(edge.caller)
+            app_name = caller_node.name if caller_node else edge.caller
+            for ep in edge.endpoints:
+                p = (ep.path or "").split("?", 1)[0].split("#", 1)[0]
+                if p.startswith("/") and len(p) > 1:
+                    segs = [s for s in p.split("/") if s]
+                    if segs:
+                        unmatched_prefixes.setdefault(app_name, set()).add("/" + segs[0])
+        if unmatched_prefixes:
+            svc_names = sorted({s.name for s in ctx.services.values()})
+            svc_hint = ", ".join(svc_names[:8]) + (" 等" if len(svc_names) > 8 else "") if svc_names else "<spring.application.name>"
+            lines.append("")
+            lines.append("### 未匹配前端相对路径配置引导（`.dda.yml`）")
+            lines.append("")
+            lines.append(
+                f"以下前端相对路径未匹配仓内网关路由表（且默认生产模式不采用开发代理），因而保留 `UNKNOWN`。"
+                f"可在目标项目根目录新建 `.dda.yml` 并填入目标服务（已发现服务：{svc_hint}），或开发联调时使用 `--frontend-mode development`："
+            )
+            lines.append("")
+            lines.append("```yaml")
+            lines.append("frontend_targets:")
+            for app_name in sorted(unmatched_prefixes):
+                lines.append(f"  {app_name}:")
+                for pref in sorted(unmatched_prefixes[app_name]):
+                    lines.append(f"    {pref}: <目标服务名>")
+            lines.append("```")
     lines.append("")
 
     # 多 profile 对比表

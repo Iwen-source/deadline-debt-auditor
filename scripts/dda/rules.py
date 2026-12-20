@@ -550,14 +550,21 @@ def check_call_cycle(ctx: ScanContext, chains: list[Chain], metrics_map: dict[st
     for ch in chains:
         if not ch.truncated_cycle:
             continue
-        path_str = " -> ".join(ctx.graph.nodes[n].name for n in ch.nodes)
-        evs = [e for eid in ch.edges for e in ctx.graph.edges[eid].evidence]
+        # 提取真实环路后缀（从重复出现的环首节点起），避免多个前端入口命中同一服务环时重复刷屏
+        cycle_nodes = list(ch.nodes)
+        cycle_edges = list(ch.edges)
+        if len(ch.nodes) >= 2 and ch.nodes[-1] in ch.nodes[:-1]:
+            start_idx = ch.nodes.index(ch.nodes[-1])
+            cycle_nodes = ch.nodes[start_idx:]
+            cycle_edges = ch.edges[start_idx:]
+        path_str = " -> ".join(ctx.graph.nodes[n].name for n in cycle_nodes)
+        evs = [e for eid in cycle_edges for e in ctx.graph.edges[eid].evidence]
         out.append(
             Finding(
                 rule="CALL_CYCLE",
                 severity="MED",
                 certainty="DEFINITE",
-                edge_ids=list(ch.edges),
+                edge_ids=list(cycle_edges),
                 chain_ids=[ch.id],
                 message=f"检测到服务级循环依赖路径（已截断）: {path_str}",
                 evidence=list(dict.fromkeys(evs)),

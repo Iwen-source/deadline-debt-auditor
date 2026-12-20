@@ -390,3 +390,36 @@ def test_explicit_production_target_mapping_is_scoped_to_prefix(work_tmp):
     assert edges["/apple"].binding_status == "UNKNOWN"
     assert edges["/a/item"].timeout.total_per_attempt.interval.hi == 7100
     assert any(ev.key == "frontend_targets" for ev in edges["/a/item"].binding_evidence)
+
+
+def test_gateway_route_table_infers_relative_frontend_target_without_forging_unmatched(work_tmp):
+    """仓内唯一 Gateway 的具体 Path 谓词将匹配的前端相对路径标为 INFERRED，未匹配路径保持 UNKNOWN 并给 .dda.yml 引导。"""
+    put(
+        work_tmp,
+        "gateway/src/main/resources/application.yml",
+        "server:\n  port: 8080\nspring:\n  application:\n    name: api-gw\n  cloud:\n    gateway:\n      httpclient:\n        connect-timeout: 1000\n        response-timeout: 5s\n      routes:\n        - id: order-route\n          uri: lb://order-svc\n          predicates:\n            - Path=/api/v1/orders/**\n",
+    )
+    put(
+        work_tmp,
+        "order-svc/src/main/resources/application.yml",
+        "server:\n  port: 8081\nspring:\n  application:\n    name: order-svc\n",
+    )
+    put(work_tmp, "portal/package.json", '{"name":"portal","dependencies":{"axios":"1"}}')
+    put(
+        work_tmp,
+        "portal/src/http.js",
+        "import axios from 'axios';\n"
+        "const api = axios.create({ baseURL: '/api/v1', timeout: 2000 });\n"
+        "api.get('/orders/list');\n"
+        "api.get('/unknown-domain/ping');\n",
+    )
+    result = run_scan(work_tmp, frontend_mode="production", deterministic=True)
+    edges = {ep.path: e for e in result.ctx.graph.edges.values() for ep in e.endpoints if e.kind in ("FE_GW", "FE_SVC")}
+    assert edges["/api/v1/orders/list"].callee == "gw:api-gw"
+    assert edges["/api/v1/orders/list"].binding_status == "INFERRED"
+    assert any(ev.key == "gateway_route_match" for ev in edges["/api/v1/orders/list"].binding_evidence)
+    assert edges["/api/v1/unknown-domain/ping"].binding_status == "UNKNOWN"
+    assert "frontend_targets:" in result.markdown
+    assert "/api:" in result.markdown
+    assert result.json_data["coverage"]["inferred_bindings"] >= 1
+

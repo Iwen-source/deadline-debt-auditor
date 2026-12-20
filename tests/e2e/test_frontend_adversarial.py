@@ -125,3 +125,140 @@ def test_unmodeled_batch_taints_its_solver_chain_but_not_independent_request(wor
             for edge_id in c.edges for ep in r.ctx.graph.edges[edge_id].endpoints}
     assert status['/batch']=='INSUFFICIENT_EVIDENCE'
     assert status['/probe']=='CANDIDATE'
+
+
+def test_try_catch_shared_ui_helper_is_not_callback_retry(work_tmp):
+    """本地降级反例：try/catch 均调用同一本地 UI helper，不构成对请求的 callback-retry。"""
+    r = scan(
+        work_tmp,
+        """
+function setStatus(msg) { return msg; }
+function buildFallback() { return [{ id: 1 }]; }
+async function generate() {
+  try {
+    setStatus('loading');
+    const res = await api.post('/ai/schedule', {});
+    setStatus('done');
+    return res;
+  } catch (err) {
+    buildFallback();
+    setStatus('fallback');
+    return null;
+  }
+}
+generate();
+""",
+    )
+    edges = requests(r, '/ai/schedule')
+    assert edges
+    assert not any(p.mechanism == 'callback-retry' for e in edges for p in e.retries)
+
+
+def test_try_catch_fallback_with_different_args_is_not_callback_retry(work_tmp):
+    """不同参数降级反例：try 与 catch 调用同一封装但参数不同，不判为同一请求重试。"""
+    r = scan(
+        work_tmp,
+        """
+function fetchEndpoint(path) { return api.get(path); }
+async function load() {
+  try {
+    return await fetchEndpoint('/primary');
+  } catch (err) {
+    return await fetchEndpoint('/fallback');
+  }
+}
+load();
+""",
+    )
+    primary = requests(r, '/primary')
+    assert primary
+    assert not any(p.mechanism == 'callback-retry' for e in primary for p in e.retries)
+
+
+def test_for_of_candidate_and_failover_loops_are_not_loop_retry(work_tmp):
+    """候选遍历与故障转移反例：for...of 遍历候选 ID 或候选地址，不判为 loop-retry。"""
+    r = scan(
+        work_tmp,
+        """
+async function probeCandidates(ids, hosts) {
+  for (const id of ids) {
+    try {
+      const res = await api.get('/records/lookup', { params: { id } });
+      if (res) return res;
+    } catch {}
+  }
+  for (const host of hosts) {
+    try {
+      await api.get('/health', { params: { host } });
+      return true;
+    } catch (e) {
+      if (e) return false;
+    }
+  }
+  return false;
+}
+probeCandidates(['a', 'b'], ['h1', 'h2']);
+""",
+    )
+    for ep in ('/records/lookup', '/health'):
+        edges = requests(r, ep)
+        assert edges
+        assert not any(p.mechanism == 'loop-retry' for e in edges for p in e.retries)
+
+
+def test_indexed_candidate_loop_with_empty_catch_is_not_loop_retry(work_tmp):
+    """下标候选遍历反例：for (let i=0; i<list.length; i++) + 空 catch 不判为 loop-retry。"""
+    r = scan(
+        work_tmp,
+        """
+async function tryAll(list) {
+  for (let i = 0; i < list.length; i++) {
+    try {
+      return await api.get('/candidate', { params: { item: list[i] } });
+    } catch {}
+  }
+}
+tryAll(['x', 'y']);
+""",
+    )
+    edges = requests(r, '/candidate')
+    assert edges
+    assert not any(p.mechanism == 'loop-retry' for e in edges for p in e.retries)
+
+
+def test_true_callback_retry_and_loop_retry_still_detected(work_tmp):
+    """真重试正例：回调重调与计次 429 重试循环均须检出。"""
+    r = scan(
+        work_tmp,
+        """
+function pause(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+async function withRetry(executor) {
+  try {
+    return await executor();
+  } catch (e) {
+    if (!e) throw e;
+    await pause(600);
+    return executor();
+  }
+}
+async function loopRetry() {
+  for (let attempt = 0; attempt <= 2; attempt += 1) {
+    try {
+      return await api.get('/blob');
+    } catch (e) {
+      if (e?.response?.status !== 429 || attempt >= 2) throw e;
+      await pause(300);
+    }
+  }
+}
+withRetry(() => api.post('/auth/login', {}));
+loopRetry();
+""",
+    )
+    login_edges = requests(r, '/auth/login')
+    assert login_edges
+    assert any(p.mechanism == 'callback-retry' and p.attempts.hi == 2 for e in login_edges for p in e.retries)
+    blob_edges = requests(r, '/blob')
+    assert blob_edges
+    assert any(p.mechanism == 'loop-retry' and p.attempts.hi == 3 for e in blob_edges for p in e.retries)
+

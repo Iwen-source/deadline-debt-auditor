@@ -19,7 +19,7 @@ def test_acceptance_five_numbers_reconciliation(work_tmp):
     code = cli_main(["scan", str(FIXTURES / "fx-acceptance"), "--deterministic", "--out", str(out_dir)])
     assert code == 2
     data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
-    assert data["schema_version"] == "1.3"
+    assert data["schema_version"] == "1.4"
 
     m_idem = next(
         m for m in data["metrics"]
@@ -50,10 +50,12 @@ def test_acceptance_raw_preserves_unknown_and_gaps():
     assert res.exit_code == 1
     # 无 @FeignClient 时不凭空为 order-service -> product-service 或 payment-service 造边
     assert not any(e.kind == "FEIGN" for e in res.ctx.graph.edges.values())
-    # 前端相对地址 /api 目标为 UNKNOWN，手写拦截器重试次数为 [1, ∞]
+    # 前端相对地址 /api 无 .dda.yml 时不作为 RESOLVED 显式绑定（由网关路由表匹配为 INFERRED 或保持 UNKNOWN），
+    # 手写拦截器重试次数为 [1, ∞]
     fe_edges = [e for e in res.ctx.graph.edges.values() if e.kind in ("FE_GW", "FE_SVC")]
     assert len(fe_edges) >= 1
-    assert all(e.binding_status == "UNKNOWN" for e in fe_edges)
+    assert all(e.binding_status != "RESOLVED" for e in fe_edges)
+    assert any(e.binding_status == "INFERRED" for e in fe_edges)
     assert any(
         e.retry_status != "KNOWN" or any(r.attempts.hi == float("inf") for r in e.retries)
         for e in fe_edges
