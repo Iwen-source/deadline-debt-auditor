@@ -132,3 +132,40 @@ class Svc {
     res_r4j = run_scan(repo_r4j, deterministic=True)
     nbj_r4j = [f for f in res_r4j.findings if f.rule == "NO_BACKOFF_JITTER"]
     assert any(f.severity == "MED" and "无退避延迟" in f.message for f in nbj_r4j)
+
+
+def test_p1_5_solver_preserves_shared_deadline_and_declares_approximations(work_tmp):
+    # 共享 deadline（axios-retry shouldResetTimeout=false）+ 完整证据 -> 回代保留结构且明示三处近似
+    repo = work_tmp / "solver-shared"
+    _write(repo, "web/package.json", '{"name":"web","dependencies":{"axios":"1.7.0","axios-retry":"4.5.0"}}')
+    _write(repo, "web/src/api.ts", """
+import axios from 'axios'
+import axiosRetry from 'axios-retry'
+const api = axios.create({ baseURL: 'http://localhost:8080/api', timeout: 5000 })
+axiosRetry(api, { retries: 1, retryDelay: () => 0, shouldResetTimeout: false })
+api.get('/orders/1')
+""")
+    _write(repo, "gw/src/main/resources/application.yml", """
+server: {port: 8080}
+spring:
+  application: {name: gw}
+  cloud:
+    gateway:
+      httpclient: {connect-timeout: 500, response-timeout: 3s}
+      routes:
+        - id: r1
+          uri: lb://order
+          predicates: [Path=/api/orders/**]
+""")
+    _write(repo, "order/src/main/resources/application.yml", "spring:\n  application: {name: order}\n")
+    res = run_scan(repo, slo_ms=2500, deterministic=True)
+    assert res.solver_results and res.solver_results[0].runtime_verified is False
+    notes_joined = " ".join(res.solver_results[0].resource_notes)
+    assert "min(500ms, cap/5)" in notes_joined and "30%/70%" in notes_joined and "共享总预算" in notes_joined
+
+    # 证据不足仍输出 INSUFFICIENT_EVIDENCE
+    repo_gap = work_tmp / "solver-gap"
+    _write(repo_gap, "web/package.json", '{"name":"web","dependencies":{"axios":"1.7.0"}}')
+    _write(repo_gap, "web/src/api.ts", "import axios from 'axios'\nconst api = axios.create({ baseURL: '/api', timeout: 5000 })\napi.get('/orders/1')\n")
+    res_gap = run_scan(repo_gap, slo_ms=2500, deterministic=True)
+    assert res_gap.solver_results and res_gap.solver_results[0].status == "INSUFFICIENT_EVIDENCE"

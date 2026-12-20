@@ -224,12 +224,21 @@ def solve_for_chains(
             plan_nb.append((sug_n, sug_b, lb, actual_overhead))
             budget = next_pool
 
-        # 用相同模型回代建议；资源与本地耗时保持现状，不以尚未落地的资源优化宣称可行。
+        # 用相同模型回代建议；保留原边共享 total_deadline 与 extra_caps 结构，资源与本地耗时保持现状。
         replay_graph = deepcopy(ctx.graph)
+        had_shared_deadline = False
         for advice in advices:
             edge = replay_graph.edges[advice.edge_id]
-            edge.timeout = TimeoutPolicy(total_per_attempt=TimeValue(
-                Interval.exact(advice.suggested_cap_ms), SourceKind.EXPLICIT))
+            orig_deadline = edge.timeout.total_deadline
+            if orig_deadline is not None:
+                had_shared_deadline = True
+                edge.timeout = TimeoutPolicy(
+                    total_deadline=TimeValue(Interval.exact(advice.suggested_cap_ms), SourceKind.EXPLICIT),
+                    label=edge.timeout.label,
+                )
+            else:
+                edge.timeout = TimeoutPolicy(total_per_attempt=TimeValue(
+                    Interval.exact(advice.suggested_cap_ms), SourceKind.EXPLICIT))
             n = advice.suggested_attempts
             edge.retries = [RetryPolicy(
                 "budget-candidate", Interval.exact(n),
@@ -257,6 +266,11 @@ def solve_for_chains(
             req_inner += entry_work
             if math.isfinite(req_inner):
                 min_slo = int(math.ceil(req_inner / 50.0) * 50)
+        res_notes.append(
+            "求解近似说明：connect/read 建议按 min(500ms, cap/5) 经验拆分；中间服务本地资源与下游按 30%/70% 经验分配；"
+            + ("回代保留了原边共享总预算与 extra_caps 结构并收敛为单层候选重试。" if had_shared_deadline
+               else "回代保留了原边 extra_caps 结构并将重试收敛为单层候选重试。")
+        )
         res_notes.append("仅为静态模型候选预算；运行时延迟、容量、取消传播及业务可用性尚未验证。")
         results.append(
             ChainSolveResult(

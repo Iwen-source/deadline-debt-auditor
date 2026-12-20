@@ -90,6 +90,11 @@ SLO 必须为正整数毫秒。求解器优先收敛重叠重试，原本 N=1 �
 
 `CANDIDATE` 表示当前模型约束下得到候选，`INFEASIBLE` 表示不能满足当前约束。`INSUFFICIENT_EVIDENCE` 表示受影响链的关系、超时或策略等尚未确定，此时不提供精确配置、最小可行 SLO 或伪造回代值；独立已知链仍可求解。JSON 保留 `feasible` 兼容字段及 `analysis_gaps`。所有结果 `runtime_verified=false`，需要实际延迟、容量和取消行为验收。
 
+求解器包含三处经验近似（均在输出 `resource_notes` 中明示）：
+1. 建议配置中的 `connect/read` 拆分采用经验启发式 `connect = min(500ms, cap / 5)`、`read = cap - connect`；
+2. 中间服务同时包含本地资源与下游调用时，按 `30% / 70%` 经验比例划分预算池；
+3. 模型回代保留原边 `extra_caps` 与共享 `total_deadline` 结构，并将重试收敛为单层候选重试，属于静态近似。
+
 ## 假设 A1–A7
 
 - A1：慢失败场景，每次尝试耗尽本层 cap 或被调方模型工作时长。
