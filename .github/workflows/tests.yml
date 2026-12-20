@@ -37,10 +37,13 @@ jobs:
         run: npm test --cache .cache/npm
       - name: 安装独立执行对照依赖
         if: matrix.python-version == '3.13'
-        run: npm install --prefix .dda/runtime --cache .cache/npm --ignore-scripts --no-audit --no-fund --save-exact axios@1.22.0
+        run: npm install --prefix .dda/runtime --cache .cache/npm --ignore-scripts --no-audit --no-fund --save-exact axios@1.22.0 axios-retry@4.5.0
       - name: CLI 报告与真实 axios 源码执行对照
         if: matrix.python-version == '3.13'
         run: python tests/integration/request_oracle.py .dda/runtime/node_modules/axios
+      - name: 真实 axios-retry 语义对照
+        if: matrix.python-version == '3.13'
+        run: node tests/integration/axios_retry.mjs .dda/runtime
 
   shared-feign:
     runs-on: ubuntu-latest
@@ -53,3 +56,15 @@ jobs:
       - name: 真实多模块 Feign 装配与调用方配置归属
         shell: pwsh
         run: ./tests/integration/shared-feign/run.ps1
+
+  spring-aop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Resilience4j AOP 作用域对照
+        shell: pwsh
+        run: ./tests/integration/spring/run.ps1
