@@ -275,7 +275,7 @@ dsh plugin add github:Iwen-source/deadline-debt-auditor
 
 ```bash
 python -m pip install -r "<Skill安装目录>/requirements.txt"
-python "<Skill安装目录>/scripts/dda.py" --version  # 输出 dda 1.2.0
+python "<Skill安装目录>/scripts/dda.py" --version  # 输出 dda 1.3.0
 python "<Skill安装目录>/scripts/dda.py" scan "<项目目录>" --profile prod --out "<报告目录>"
 ```
 
@@ -327,6 +327,13 @@ GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 �
 | 3 | 参数、路径或执行错误 |
 
 默认 `--fail-on high`；`--fail-on none` 不消除分析不完整的警告。接入 CI 时先保存报告、完成项目级验收，再决定哪些退出码阻断。
+
+### JSON Schema 1.2 → 1.3 迁移说明（v1.3.0）
+
+- `schema_version` 由 `"1.2"` 递增至 `"1.3"`，下游消费方应显式校验该字段。
+- `metrics[].user_worst` 与 `metrics[].edges[].observed` 语义切换为**慢服务端对齐口径**（不含 `connect`）；原含 `connect` 的墙钟上界移至新增字段 `metrics[].user_worst_wall` 与 `metrics[].edges[].observed_wall`。
+- `metrics[].edges[]` 新增 `response_cap`（对齐口径响应上限，用于僵尸时长与 `BUDGET_OVERFLOW` 判定）与 `connect_cap`（连不上场景建连等待上限）。
+- `metrics[].completeness` 在链路无任何叶子配置来源时由 `1.0` 改为 `null`（Markdown 显示“无数据”）。
 
 目前不完整支持任意动态 JavaScript、复杂 Maven profiles / 外部父模型、反射及动态注入、跨类代理嵌套、WebClient / RestTemplate / JDK HttpClient 调用预算、完整串并行与取消传播。可识别的缺口会记录；这些边界内的运行行为仍需人工、追踪或实测补充。
 

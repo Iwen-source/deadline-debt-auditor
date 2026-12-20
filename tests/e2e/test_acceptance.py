@@ -19,6 +19,7 @@ def test_acceptance_five_numbers_reconciliation(work_tmp):
     code = cli_main(["scan", str(FIXTURES / "fx-acceptance"), "--deterministic", "--out", str(out_dir)])
     assert code == 2
     data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert data["schema_version"] == "1.3"
 
     m_idem = next(
         m for m in data["metrics"]

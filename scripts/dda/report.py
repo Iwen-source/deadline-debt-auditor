@@ -90,7 +90,7 @@ def build_json_report(
     cov = compute_coverage(ctx)
     cov["truncated_chains"] = truncated_chains
     data: dict = {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "tool_version": __version__,
         "parser_version": ctx.cfg.get('_parser_version'),
         "repo": "." if deterministic else ctx.root.as_posix(),
