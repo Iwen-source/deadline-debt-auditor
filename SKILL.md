@@ -1,6 +1,6 @@
 ---
 name: deadline-debt-auditor
-description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运行随附 Python 引擎生成带源码证据的静态预算报告，辅助排查预算冲突、潜在重试放大和写请求重试风险。适用于相关配置审查、超时故障分析和修改前后比较；结果基于服务级候选链，需要核对运行时证据。
+description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运行随附 Python 引擎生成带源码证据的静态预算报告，辅助排查预算冲突、潜在重试放大和写请求重试风险。适用于相关配置审查、超时故障分析和修改前后比较；结果基于服务级候选链，需要核对运行时证据。不适用于非 Spring Cloud 技术栈、无 axios 前端且无网关/OpenFeign 配置的项目。
 ---
 
 # 超时与重试配置审查
@@ -13,13 +13,13 @@ description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运�
 
 先查看构建模块、实际 HTTP 入口和客户端类型，确定环境与部署依据。需要完整依赖时安装本 Skill 的 `requirements.txt`，使用宿主已授权的虚拟环境与缓存位置。不要执行被审查项目的 JS、构建脚本或任意表达式来推断配置。
 
-1. 运行扫描，明确业务仓库、环境与入口：
+1. 运行扫描，明确业务仓库、环境与入口（写入被审查仓库 `<repo>/.dda/report` 前请先征得用户确认，或优先使用仓外/临时目录作为 `--out`）：
 
    ```bash
-   python <skill_dir>/scripts/dda.py scan <repo> --profile prod --out <repo>/.dda/report
+   python <skill_dir>/scripts/dda.py scan <repo> --profile prod --out <report_dir>
    ```
 
-   环境不确定时用 `--all-profiles`；本地 Nacos 等快照用 `--extra-config <文件或目录>`，支持仓库内外路径及重复指定。按目标预算讨论时加 `--slo 3000`，单位毫秒且必须大于零。
+   注：CLI 省略 `--out` 时默认写入 `<repo>/.dda/report`。环境不确定时用 `--all-profiles`；本地 Nacos 等快照用 `--extra-config <文件或目录>`，支持仓库内外路径及重复指定。按目标预算讨论时加 `--slo 3000`，单位毫秒且必须大于零。
 
 2. 先读扫描状态和输入质量，再读问题与逐跳推导。核对服务、请求入口、环境、配置来源、未解析项及路径截断。检查请求级 `endpoints` / `request_scope`、目标 `binding_status` / `binding_evidence` 和 `analysis_gaps`；不能用实例默认值代替逐请求覆盖。`partial` / `unsupported` 不表示安全；显式入口未匹配是参数错误。
 
@@ -38,10 +38,10 @@ description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运�
 
    汇报受影响候选链、配置事实、模型耗时、最多尝试次数及条件、剩余工作估算与 `file:line`。给出需要核对的业务证据和联动修改建议。用户只要求审查时交付建议；已授权修改时按授权范围推进，避免重复要求笼统确认。
 
-5. 修改前保留 Git 基线，修改后复核：
+5. 修改前保留 Git 基线，修改后复核（`diff` 会在目标 `<repo>/.dda` 内创建并清理基线临时目录，对只读仓不可用，执行前请先确认）：
 
    ```bash
-   python <skill_dir>/scripts/dda.py diff <repo> --base <修改前的Git引用> --all-profiles --out <repo>/.dda/report
+   python <skill_dir>/scripts/dda.py diff <repo> --base <修改前的Git引用> --all-profiles --out <report_dir>
    ```
 
    读取 `diff.md` / `diff.json` 的逐环境结果；`--base HEAD` 适用于尚未提交的修改。Diff 的 SLO 门禁阻断新增或恶化的确定超限；`analysis_regressions` 和 `possible_slo_breaches` 表示需要补证据，不能把解析退化当成已证实故障。既有未恶化超限仍需说明。仓库外快照是共享覆盖，不能声称完成历史快照比较。
