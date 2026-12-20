@@ -1,4 +1,4 @@
-"""判定规则集（见设计方案 v2 第 9 节）：12 条 MVP 规则、按边去重与 .dda.yml 抑制。"""
+"""判定规则集（见 references/rules.md）：12 条 MVP 规则、按边去重与 .dda.yml 抑制。"""
 from __future__ import annotations
 
 from dataclasses import replace

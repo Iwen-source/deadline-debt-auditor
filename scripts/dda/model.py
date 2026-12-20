@@ -1,4 +1,4 @@
-"""统一数据模型（见设计方案 v2 第 5 节）。"""
+"""统一数据模型（节点、调用边、证据、链路指标与风险发现）。"""
 from __future__ import annotations
 
 import hashlib

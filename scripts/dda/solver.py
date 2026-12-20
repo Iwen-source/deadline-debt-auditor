@@ -1,4 +1,4 @@
-"""SLO 预算约束求解器（见设计方案 v2 第 10 节）：自顶向下约束传播、下限校验与最小可行 SLO 反推。"""
+"""SLO 预算约束求解器（见 references/formulas.md）：自顶向下约束传播、下限校验与最小可行 SLO 反推。"""
 from __future__ import annotations
 
 import math

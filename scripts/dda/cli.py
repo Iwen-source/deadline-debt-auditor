@@ -1,4 +1,4 @@
-"""命令行入口（scan / diff / explain，见设计方案 v2 第 11 节）。"""
+"""命令行入口（scan / diff / explain）。"""
 from __future__ import annotations
 
 import argparse

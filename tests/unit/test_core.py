@@ -134,7 +134,7 @@ def test_yaml_and_properties_loaders_and_profiles(work_tmp):
     assert ps_dev.get("demo.timeout").value == "1000"
 
 
-# ---------------- calculator（含设计方案 3.5 节完整手算数字 + 多机制嵌套 + 无效 TimeLimiter） ----------------
+# ---------------- calculator（手算基准链路 + 多机制嵌套 + 无效 TimeLimiter） ----------------
 def test_calculator_section_3_5_and_edge_cases():
     g = Graph()
     g.add_node(Node("fe:web", "FE", "web"))

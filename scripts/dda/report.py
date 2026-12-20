@@ -1,4 +1,4 @@
-"""报告生成（Markdown + JSON）与退出码判定（见设计方案 v2 第 11 节）。"""
+"""报告生成（Markdown + JSON）与退出码判定。"""
 from __future__ import annotations
 
 import datetime as dt

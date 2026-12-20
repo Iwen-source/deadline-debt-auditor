@@ -1,4 +1,4 @@
-"""嵌套最坏耗时计算器（见设计方案 v2 第 3 节与第 8 节）。纯函数、无 I/O。"""
+"""嵌套最坏耗时计算器（双口径与区间算术见 references/formulas.md）。纯函数、无 I/O。"""
 from __future__ import annotations
 
 from .graph import Graph

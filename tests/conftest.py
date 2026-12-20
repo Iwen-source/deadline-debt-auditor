@@ -1,4 +1,4 @@
-"""测试公共夹具：将 scripts 加入 sys.path，并把所有临时目录固定在工作区 D 盘下。"""
+"""测试公共夹具：将 scripts 加入 sys.path，并把所有临时目录固定在仓库内 tests/.tmp 下。"""
 from __future__ import annotations
 
 import shutil

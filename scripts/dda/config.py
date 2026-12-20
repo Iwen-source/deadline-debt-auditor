@@ -1,4 +1,4 @@
-""".dda.yml 项目配置读取（见设计方案第 14 节）。"""
+""".dda.yml 项目配置读取。"""
 from __future__ import annotations
 
 import re

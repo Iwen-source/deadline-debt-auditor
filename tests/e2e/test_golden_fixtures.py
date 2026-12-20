@@ -1,4 +1,4 @@
-"""端到端黄金测试：覆盖设计方案第 15.3 节全部 13 类场景 + CLI/explain/all-profiles/diff 回归。"""
+"""端到端黄金测试：覆盖 13 类核心场景 + CLI/explain/all-profiles/diff 回归。"""
 from __future__ import annotations
 
 import json
