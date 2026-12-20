@@ -7,6 +7,7 @@ import sys
 import traceback
 from pathlib import Path
 
+from . import __version__
 from .diff import DiffError, run_diff
 from .pipeline import ScanResult, discover_all_profiles, run_scan
 from .report import build_json_report, render_json, render_markdown
@@ -35,17 +36,22 @@ def _add_common_scan_args(p: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    ver_str = f"dda {__version__}"
     parser = argparse.ArgumentParser(prog="dda.py", description="deadline-debt-auditor：Spring Cloud + Vue 超时链债务审计器")
+    parser.add_argument("--version", action="version", version=ver_str)
     sub = parser.add_subparsers(dest="cmd")
 
     p_scan = sub.add_parser("scan", help="扫描仓库并生成超时链审计报告")
+    p_scan.add_argument("--version", action="version", version=ver_str)
     _add_common_scan_args(p_scan)
 
     p_diff = sub.add_parser("diff", help="与 Git 基线对比受影响链路与新增问题")
+    p_diff.add_argument("--version", action="version", version=ver_str)
     _add_common_scan_args(p_diff)
     p_diff.add_argument("--base", required=True, help="对比基线 git ref（如 HEAD、main）")
 
     p_exp = sub.add_parser("explain", help="打印单条链或单条边的完整算式推导与证据")
+    p_exp.add_argument("--version", action="version", version=ver_str)
     p_exp.add_argument("repo", help="目标仓库根目录")
     p_exp.add_argument("--profile", default=None)
     p_exp.add_argument("--frontend-mode", default=None)

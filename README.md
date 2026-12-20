@@ -250,7 +250,7 @@ dsh plugin add github:Iwen-source/deadline-debt-auditor
 
 ```bash
 python -m pip install -r "<Skill安装目录>/requirements.txt"
-python "<Skill安装目录>/scripts/dda.py" --version
+python "<Skill安装目录>/scripts/dda.py" --version  # 输出 dda 1.2.0
 python "<Skill安装目录>/scripts/dda.py" scan "<项目目录>" --profile prod --out "<报告目录>"
 ```
 
