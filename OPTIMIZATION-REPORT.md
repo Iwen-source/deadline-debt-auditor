@@ -104,7 +104,7 @@
 | CLI 实测 | `python scripts/dda.py --version` / `scan fx-basic` / `scan fx-healthy` / `scan fx-acceptance` | **PASS** | `--version` → `dda 1.2.0` (0)；`fx-basic` 退出码 2；`fx-healthy` 退出码 0；`fx-acceptance` 退出码 2 |
 
 **未运行项及原因**：
-- 新提交的 GitHub Actions 远端 CI 尚未推送触发（本地已跑通全部等价命令）；主干基准 CI（`50490383240`）已确认 `success`。
+- GitHub Actions 远端 CI（run `50582269756` @ `48e3f42`）已验证 **6/6 全绿**（含新接入的 `axios_retry.mjs` 与 `spring-aop`）；后续提交待推送后复查。
 - Linux 原生 bash 运行与 macOS 环境：当前执行机为 Windows 11，未在原生 Linux/macOS 实测。
 - 真实宿主插件安装（`dsh plugin add` / Claude 插件）：本机无 DSH/Claude 宿主安装环境，仅完成 `npm test` 真实打包搬移注册测试。
 

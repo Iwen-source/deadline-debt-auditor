@@ -143,7 +143,7 @@ def render_markdown(
     lines: list[str] = []
     lines.append("# 超时链债务审计报告（deadline-debt-auditor）")
     lines.append("")
-    lines.append("> 服务级候选链的静态模型估算（假设 A1–A7）。确定性指同输入可重复，不代表运行时预测准确。")
+    lines.append("> 本报告为**静态配置层面的最坏情况估算**（服务级候选链，假设 A1–A7），不代表线上实测；运行时动态覆盖或代码热改无法检出。")
     status = scan_status(ctx, chains, truncated_chains)
     labels = {"complete": "已完成受支持输入的扫描，仍需核对模型假设",
               "partial": "扫描不完整：存在未解析项、盲区、降级解析或路径截断",
@@ -302,7 +302,7 @@ def render_markdown(
             ev_locs = ", ".join(dict.fromkeys(e.loc for e in f.evidence if e.file)) or "无文件位置"
             lines.append(f"- **[{f.severity}] `{f.rule}`{cert_tag}**：{f.message}")
             if not f.gate_eligible:
-                lines.append("  - 判定边界：证据不足，此项不触发风险阻断。")
+                lines.append("  - 为什么不确定 / 需确认什么：证据不完整（存在未解析项、未核实默认值或条件性重试），此项不触发阻断；请结合下方待核查项与源码位置核对实际运行时配置或补充 `.dda.yml`。")
             for assumption in f.assumptions:
                 lines.append(f"  - 待核查：{assumption}")
             lines.append(f"  - 证据：`{ev_locs}`" + (f" | 关联链：{', '.join(f'`{c}`' for c in f.chain_ids[:6])}" if f.chain_ids else ""))

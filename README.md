@@ -119,7 +119,7 @@ deadline-debt-auditor/
 │       ├── interval.py / calculator.py # 区间耗时与重试放大计算模型
 │       ├── rules.py / solver.py / diff.py # 风险规则、SLO 预算求解与基线差异
 │       └── report.py                # Markdown / JSON 源码证据报告生成
-└── tests/                           # unit / rules / e2e (fx-basic, fx-healthy) / integration (axios + Spring Boot)
+└── tests/                           # unit / rules / e2e (fx-basic, fx-healthy, fx-acceptance, fx-acceptance-raw) / integration (axios + Spring Boot)
 ```
 
 ## 三分钟运行
@@ -336,6 +336,11 @@ GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 �
 - `metrics[].completeness` 在链路无任何叶子配置来源时由 `1.0` 改为 `null`（Markdown 显示“无数据”）。
 
 目前不完整支持任意动态 JavaScript、复杂 Maven profiles / 外部父模型、反射及动态注入、跨类代理嵌套、WebClient / RestTemplate / JDK HttpClient 调用预算、完整串并行与取消传播。可识别的缺口会记录；这些边界内的运行行为仍需人工、追踪或实测补充。
+
+**真实项目实测已知限制**（基于 `cloud-hospital-ct-workbench` @ `8497400` 实测对账，详见 [references/validation.md](references/validation.md)）：
+- 前端有限解释器当前对普通 `try/catch` 降级与候选列表/地址故障转移循环存在较高误报（该项目中 `callback-retry` / `loop-retry` 误报占总 finding 的 `55.9%`，高于 `20%` 推广阈值，均被降级为 `POSSIBLE` 且 `gate_eligible=false`，不触发阻断退出码 `2`）。
+- 仅使用 `spring-boot-starter-jdbc`（无 MyBatis 依赖）的服务目前仍会附加 MyBatis 语句超时 UNKNOWN 项。
+- 前端使用相对路径 `/api` 且未提供 `.dda.yml` `frontend_targets` 时，绝大多数请求目标为 `UNKNOWN`（该项目中 `448/473` = `94.7%`），需补充部署映射才能形成完整端到端链。
 
 - [模型与假设](references/formulas.md)
 - [规则及配置示例](references/rules.md)

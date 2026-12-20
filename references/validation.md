@@ -46,6 +46,26 @@ Client 只合成网络响应以避免访问外网；注册、装配、配置绑�
 
 原有 `tests/integration/spring` 保留 Resilience4j AOP 对照。
 
+## 真实项目独立实测对账（2026-12-20）
+
+- **目标项目**：`cloud-hospital-ct-workbench` @ `8497400`（真实多模块 Spring Boot 3.2.4 / Spring Cloud 2023.0.1 + Vue 3 / axios 项目，含 `hospital-platform` 5 个微服务 + `ct-workbench` 1 个后端 + 2 个前端）
+- **运行命令**：`python scripts/dda.py scan E:\项目\cloud-hospital-ct-workbench --out <仓外目录>`（未修改目标仓）
+- **原始扫描结果**：`scan_status=partial`，`exit_code=1`，`schema_version=1.3`，0 崩溃 / 0 解析错误；识别 6 个服务、2 个前端、484 条边（显式超时 456/484）、473 条前端请求（25 条已绑定目标、448 条因相对路径 `/api` 未配置 `frontend_targets` 目标为 `UNKNOWN`，占比 **94.7%**）、4 项盲区（`ct-rebuild-backend`/`ct-service` 的 JDK `HttpClient`，`appointment-service`/`auth-service` 的 Sentinel）。
+- **127 条 Finding 逐类对账结果**：
+
+| 分类 | 数量 | 占比 | 具体内容与源码证据锚点 | 归因 |
+|---|---:|---:|---|---|
+| **真问题** | **56** | **44.1%** | 9× `UNBOUNDED_WAIT`(DEFINITE, gate=True)：5 服务未配 Hikari 超时默认 30s + 4 服务未配 Redis 超时默认 60s；5× `UNBOUNDED_WAIT`(POSSIBLE)：`appointment-service` OpenFeign 未配超时；27× `BUDGET_OVERFLOW`(POSSIBLE)：前端 `20s` < 网关 `120s` + 下游默认资源；15× `NO_BACKOFF_JITTER`(LOW, `loop-retry`)：`client.js:80` / `features/ct/api/client.js:131` 真实 429 重试循环无抖动 | 配置与手算完全吻合 |
+| **误报：callback-retry** | **51** | **40.2%** | 24× `NO_BACKOFF_JITTER` + 14× `MULTI_LAYER_RETRY` + 13× `NON_IDEMPOTENT_RETRY`（如 `ScheduleManage.vue:1641-1665`、`TriageAssistantPanel.vue:327-347`、`ct-workbench/frontend/src/stores/settings.js:127-143`） | **前端控制流提取器误判**：将普通 `try/catch` 本地降级或错误提示误判为 `callback-retry`（N=1–2） |
+| **误报：loop-retry 与次生放大** | **20** | **15.7%** | 8× `NO_BACKOFF_JITTER`(MED) + 4× `MULTI_LAYER_RETRY`(LOW) + 8× `RETRY_AMPLIFICATION`(MED)（`HomeMedicalRecord.vue:842-871`、`workstation.js:242-252`） | **前端控制流提取器误判**：将候选 ID 遍历与多地址 `/health` 故障转移循环误判为失败重试 `loop-retry` |
+| **合计** | **127** | **100%** | **误报率 = 71 / 127 = 55.9%**（所有 71 条误报均为 `POSSIBLE` 且 `gate_eligible=False`，未导致退出码 2） | — |
+
+- **反向查漏报**：
+  - **P0 级真问题漏报**：**0 条**（Hikari 30s、Redis 60s、Feign 无超时、前端 20s < 网关 120s 预算溢出均已检出；JDK `HttpClient` 与 Sentinel 均已报 `BLINDSPOT`）。
+  - **结构性未覆盖**：448 条相对路径 `/api` 请求未提供 `.dda.yml` `frontend_targets`，未能与网关及下游拼成完整端到端链（已知设计边界）。
+  - **提取器小盲区**：`ct-rebuild-backend` 与 `ct-service` 仅使用 `spring-boot-starter-jdbc`（无 MyBatis 依赖），但 `resources.py:20-37` 仍为其 `db` 节点附加了 `mybatis.default-statement-timeout` UNKNOWN。
+- **硬性判定结论**：误报率 `55.9%` **未达到 `< 20%` 推广门槛**；上述 3 类提取器盲区已如实写入 README 已知限制，后续优化以本记录为回归基线。
+
 ## 项目抽样核对（作者自述，未经独立复核）
 
 > 说明：以下为作者在 1.2 改造期间的自述抽样记录，尚未经过独立第三方复跑复核，仅作参考。
