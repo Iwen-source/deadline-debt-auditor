@@ -99,3 +99,27 @@ SLO 必须为正整数毫秒。求解器优先收敛重叠重试，原本 N=1 �
 - A5：服务级候选依赖，真实入口、分支与串并行需要核对。
 - A6：剩余工作假设取消未传播、下游继续执行；各框架和驱动可能不同。
 - A7：Resilience4j 默认切面顺序 Retry 在外、TimeLimiter 在内；自定义切面及代理行为需要复核。
+
+## 验收对账与示例差异
+
+仓库提供 `tests/fixtures/fx-acceptance`（按验收期望表参数重构，非原始开工包文件）与 `tests/e2e/test_acceptance.py` 锁定五项核心指标：
+
+| 指标 | 验收期望 | 当前实测 | 口径说明 |
+|---|---|---|---|
+| Feign 层调用方等待 | 5500 ms | 5500 ms | 墙钟上界口径 `observed_wall`：`3 × (500 + 1000) + 2 × 500` |
+| 网关返回 504 时刻 | 3000 ms | 3000 ms | 慢服务端对齐口径 `observed`：`response-timeout = 3000ms` |
+| 网关僵尸时长 | 2500 ms | 2500 ms | 对齐口径 `W_wall(order) − response_cap(gw) = 5500 − 3000` |
+| 用户总等待 | 6000 ms | 6000 ms | 对齐口径 `user_worst`：`2 × 3000`（墙钟上界 `user_worst_wall = 7000ms`） |
+| 重试放大倍数 | 6x | 6x | 前端 `2` × Resilience4j `3`（均按总尝试次数归一化） |
+| 串行求和防错 | ≠ 7500 ms | 6000 ms / 7000 ms | 嵌套模型不产生串行求和 7500ms |
+
+原始形态场景 `tests/fixtures/fx-acceptance-raw`（无 `@FeignClient` / 无 `@Retry` 注解、前端相对地址 `/api` 与手写拦截器重试）按证据规则保持 `UNKNOWN` 与 `partial` 缺口，不放宽规则编造边或次数上限。
+
+### `fx-basic` 与验收场景的差异说明
+
+`tests/fixtures/fx-basic` 为功能回归夹具，与验收场景有四处差异，其输出数字不应与验收表混引：
+
+1. 网关 `connect-timeout` 为 `1000ms`（验收为 `500ms`），故 `user_worst_wall` 为 `[8000, 10000]ms`；
+2. 前端使用 `axios-retry` 默认 `retryDelay`（`Retry-After` 未知）且默认 `shouldResetTimeout: false`（共享 10s 预算），故 `user_worst` 为 `[6000, 10000]ms`、放大为 `3–6x`；
+3. `product-service` Redis 写了占位符默认值 `${REDIS_TIMEOUT:2s}`（验收无配置）；
+4. 补齐了 `@FeignClient` / `@Retry` 注解与完整注册代码以验证完整建链路径。

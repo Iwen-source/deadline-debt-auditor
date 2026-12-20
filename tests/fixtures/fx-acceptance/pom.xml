@@ -1,0 +1,14 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>3.2.5</version>
+  </parent>
+  <groupId>com.example</groupId>
+  <artifactId>fx-acceptance</artifactId>
+  <version>1.0.0</version>
+  <properties>
+    <spring-cloud.version>2023.0.1</spring-cloud.version>
+  </properties>
+</project>

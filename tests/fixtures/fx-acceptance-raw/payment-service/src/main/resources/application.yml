@@ -1,0 +1,11 @@
+server:
+  port: 8083
+spring:
+  application:
+    name: payment-service
+  cloud:
+    openfeign:
+      client:
+        config:
+          default:
+            read-timeout: 800

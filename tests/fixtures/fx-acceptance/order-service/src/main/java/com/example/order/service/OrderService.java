@@ -1,0 +1,19 @@
+package com.example.order.service;
+
+import com.example.order.client.ProductClient;
+import io.github.resilience4j.retry.annotation.Retry;
+import org.springframework.stereotype.Service;
+
+@Service
+public class OrderService {
+    private final ProductClient productClient;
+
+    public OrderService(ProductClient productClient) {
+        this.productClient = productClient;
+    }
+
+    @Retry(name = "productClient")
+    public String queryOrder() {
+        return productClient.getProduct();
+    }
+}

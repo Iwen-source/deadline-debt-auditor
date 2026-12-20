@@ -1,0 +1,12 @@
+server:
+  port: 8082
+spring:
+  application:
+    name: product-service
+  datasource:
+    url: jdbc:mysql://localhost:3306/product
+    hikari:
+      connection-timeout: 2000
+mybatis:
+  configuration:
+    default-statement-timeout: 2

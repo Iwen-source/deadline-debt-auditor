@@ -1,0 +1,18 @@
+server:
+  port: 8081
+spring:
+  application:
+    name: order-service
+  cloud:
+    openfeign:
+      client:
+        config:
+          default:
+            connect-timeout: 500
+            read-timeout: 1000
+resilience4j:
+  retry:
+    instances:
+      productClient:
+        max-attempts: 3
+        wait-duration: 500ms

@@ -141,9 +141,23 @@ python -m venv .venv
 
 打开 `.dda/demo/report.md`；自动化读取 `.dda/demo/report.json`。
 
-`fx-basic` 故意包含风险，退出码 **2** 是预期结果。示例的 GET 候选链为 `web-portal → gateway → order-service → product-service`，模型预算为 **8000–10000ms**，潜在尝试放大 **3–6x**。这些是静态模型结果；动态 Retry-After、未核实的 SQL 默认值等会显示为分析缺口。
+`fx-basic` 故意包含风险，退出码 **2** 是预期结果。示例的 GET 候选链为 `web-portal → gateway → order-service → product-service`，模型预算（慢服务端对齐口径）为 **6000–10000ms**（墙钟上界 **8000–10000ms**），网关僵尸时长 **2500ms**，潜在尝试放大 **3–6x**。这些是静态模型结果；动态 Retry-After、未核实的 SQL 默认值等会显示为分析缺口。
 
 健康示例可用 `scan tests/fixtures/fx-healthy --out .dda/healthy`，预期退出码为 0。
+
+### 验收对账（`fx-acceptance`）
+
+仓库另附按验收期望表参数重构的 `tests/fixtures/fx-acceptance`（非原始开工包文件）与 `tests/e2e/test_acceptance.py`，在 CI 中直接锁定五项核心指标（双口径定义见 [references/formulas.md](references/formulas.md)）：
+
+| 指标 | 验收期望 | 当前实测 | 口径说明 |
+|---|---|---|---|
+| Feign 层调用方等待 | 5500 ms | 5500 ms | 墙钟上界口径 `observed_wall`（`3 × (500 + 1000) + 2 × 500`） |
+| 网关返回 504 时刻 | 3000 ms | 3000 ms | 慢服务端对齐口径 `observed`（`response-timeout = 3000ms`） |
+| 网关僵尸时长 | 2500 ms | 2500 ms | 对齐口径 `5500 − 3000` |
+| 用户总等待 | 6000 ms | 6000 ms | 对齐口径 `user_worst`（`2 × 3000`；墙钟上界 `7000ms`） |
+| 重试放大倍数 | 6x | 6x | 前端 `2` × Resilience4j `3`（均按总尝试次数归一化） |
+
+`fx-basic` 为功能回归夹具，与验收场景存在四处差异（网关 `connect-timeout=1000ms`、前端使用 `axios-retry` 默认 `retryDelay` 与共享 10s 预算、Redis 含占位符默认值 `${REDIS_TIMEOUT:2s}`、补齐 `@FeignClient`/`@Retry` 注解），二者分别断言、不混引。原始形态场景见 `tests/fixtures/fx-acceptance-raw`（保留 UNKNOWN 与 `partial` 缺口）。
 
 ## 扫描自己的项目
 
