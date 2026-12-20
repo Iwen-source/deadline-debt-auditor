@@ -314,3 +314,39 @@ class Svc {
     rp = res.ctx.graph.edges[em.edge_id].retries[0]
     assert len(rp.backoff_ms) == 9
     assert em.backoff_total.lo == 51100 and em.backoff_total.hi == 51100
+
+
+def test_pure_jdbc_service_does_not_label_mybatis_default(work_tmp):
+    """仅含 spring-boot-starter-jdbc 且无 MyBatis 依赖/配置的服务，保留 SQL 超时 UNKNOWN 但不误标 mybatis.default-statement-timeout。"""
+    repo = work_tmp / "jdbc-only"
+    _write(
+        repo,
+        "svc/pom.xml",
+        "<project><artifactId>svc</artifactId><dependencies>"
+        "<dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-jdbc</artifactId></dependency>"
+        "</dependencies></project>",
+    )
+    _write(
+        repo,
+        "svc/src/main/resources/application.yml",
+        "spring:\n  application: {name: jdbc-svc}\n  datasource:\n    hikari: {connection-timeout: 1500}\n",
+    )
+    res = run_scan(repo, deterministic=True)
+    db_node = res.ctx.graph.nodes["res:jdbc-svc/db"]
+    assert db_node.work.interval.has_inf
+    assert "无 MyBatis 依赖" in db_node.work.note
+    assert not any(ev.key == "mybatis.default-statement-timeout" for ev in db_node.work.evidence)
+
+
+def test_defaults_json_all_entries_have_self_contained_sources():
+    """defaults.json 每条记录的 source 均须自包含可查（不含 '同上' 或空值）。"""
+    import json
+    from pathlib import Path
+
+    data = json.loads(
+        (Path(__file__).resolve().parents[2] / "scripts/dda/data/defaults.json").read_text(encoding="utf-8")
+    )
+    for item in data:
+        src = (item.get("source") or "").strip()
+        assert src and src != "同上" and ("http" in src or "feign." in src), f"bad source: {item}"
+
