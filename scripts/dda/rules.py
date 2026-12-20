@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Callable
 
+from . import defaults
 from .calculator import active_retries
 from .analysis import ALL_DIMENSIONS, chain_analysis_gaps, edge_analysis_gaps
 from .graph import ScanContext
@@ -46,6 +47,16 @@ def _edge_timeout_evidence(edge: Edge) -> list[Evidence]:
     for _, tv in edge.extra_caps:
         evs.extend(tv.evidence)
     return list(dict.fromkeys(evs or edge.evidence))
+
+
+def _unverified_default_candidate(tv) -> tuple[str, object] | None:
+    if tv is None or tv.source != SourceKind.UNKNOWN:
+        return None
+    tbl = defaults.table()
+    for ev in tv.evidence:
+        if ev.file == "defaults.json" and ev.key in tbl:
+            return ev.key, tbl[ev.key].get("value")
+    return None
 
 
 # ---------------- 1. BUDGET_OVERFLOW ----------------
@@ -95,13 +106,32 @@ def check_unbounded_wait(ctx: ScanContext, chains: list[Chain], metrics_map: dic
         callee = ctx.graph.nodes[edge.callee]
         tp = edge.timeout
         bad_parts: list[str] = []
+        unverified_parts: list[str] = []
         evs: list[Evidence] = []
-        for label, tv in (("connect", tp.connect), ("read/response", tp.read), ("timeout", tp.total_per_attempt if tp.effective else None)):
+        unverified_evs: list[Evidence] = []
+        parts_list = (("connect", tp.connect), ("read/response", tp.read), ("timeout", tp.total_per_attempt if tp.effective else None))
+        for label, tv in parts_list:
             if tv is None:
                 continue
             if tv.source == SourceKind.UNBOUNDED or (tv.source == SourceKind.FRAMEWORK_DEFAULT and tv.interval.hi >= max_def):
                 bad_parts.append(f"{label}={tv.interval.fmt()}({tv.source.value})")
                 evs.extend(tv.evidence)
+            else:
+                cand_info = _unverified_default_candidate(tv)
+                if cand_info is not None:
+                    did, cand = cand_info
+                    if cand is None or (isinstance(cand, (int, float)) and cand >= max_def):
+                        cand_desc = "无上限" if cand is None else f"{int(cand)}ms"
+                        unverified_parts.append(f"{label}=UNKNOWN(候选默认 {cand_desc}, {did})")
+                        unverified_evs.extend(tv.evidence)
+        if not bad_parts and not unverified_parts and tp.connect is not None and tp.read is not None:
+            c_info = _unverified_default_candidate(tp.connect)
+            r_info = _unverified_default_candidate(tp.read)
+            if c_info is not None and r_info is not None:
+                for label, tv, (did, cand) in (("connect", tp.connect, c_info), ("read/response", tp.read, r_info)):
+                    cand_desc = "无上限" if cand is None else f"{int(cand)}ms"
+                    unverified_parts.append(f"{label}=UNKNOWN(候选默认 {cand_desc}, {did})")
+                    unverified_evs.extend(tv.evidence)
         if bad_parts:
             out.append(
                 Finding(
@@ -112,6 +142,19 @@ def check_unbounded_wait(ctx: ScanContext, chains: list[Chain], metrics_map: dic
                     message=f"{caller.name} -> {callee.name} ({edge.client_name}): 出站调用缺少显式合理超时 [{', '.join(bad_parts)}]",
                     evidence=list(dict.fromkeys(evs + edge.evidence)),
                     suggestion=f"显式配置 connect 与 read/response 超时，避免依赖无上限或 ≥ {int(max_def)}ms 的框架默认值。",
+                )
+            )
+        elif unverified_parts:
+            out.append(
+                Finding(
+                    rule="UNBOUNDED_WAIT",
+                    severity="MED",
+                    certainty="POSSIBLE",
+                    edge_ids=[edge.id],
+                    message=f"{caller.name} -> {callee.name} ({edge.client_name}): 出站调用未显式配置超时，框架默认值未经核实 [{', '.join(unverified_parts)}]",
+                    evidence=list(dict.fromkeys(unverified_evs + edge.evidence)),
+                    suggestion=f"显式配置 connect 与 read/response 超时，避免依赖未经核实或 ≥ {int(max_def)}ms 的框架默认值。",
+                    gate_eligible=False,
                 )
             )
 
@@ -444,6 +487,28 @@ def check_connect_read_imbalance(ctx: ScanContext, chains: list[Chain], metrics_
                     suggestion="显式配置较短的 connect-timeout（内网通常 200–1000ms），以便目标宕机时快速失败。",
                 )
             )
+        elif r.source not in (SourceKind.FRAMEWORK_DEFAULT, SourceKind.UNKNOWN) and c.source == SourceKind.UNKNOWN:
+            cand_info = _unverified_default_candidate(c)
+            if cand_info is not None:
+                did, cand = cand_info
+                if cand is None or (isinstance(cand, (int, float)) and (cand >= 5000 or (not r.interval.has_inf and r.interval.hi > 0 and cand >= r.interval.hi))):
+                    cand_desc = "无上限" if cand is None else f"{int(cand)}ms"
+                    out.append(
+                        Finding(
+                            rule="CONNECT_READ_IMBALANCE",
+                            severity="LOW",
+                            certainty="POSSIBLE",
+                            edge_ids=[edge.id],
+                            message=(
+                                f"{caller.name} -> {callee.name}: 只配置了 read/response ({r.interval.fmt()})，"
+                                f"connect 未显式配置且框架默认值未经核实（候选值 {cand_desc}，见 defaults.json 证据 {did}），"
+                                f"若默认生效则 connect ≫ read"
+                            ),
+                            evidence=list(dict.fromkeys(r.evidence + c.evidence)),
+                            suggestion="显式配置较短的 connect-timeout（内网通常 200–1000ms），避免依赖未经核实的框架默认值。",
+                            gate_eligible=False,
+                        )
+                    )
         elif not c.interval.has_inf and not r.interval.has_inf and r.interval.hi > 0 and c.interval.lo >= r.interval.hi:
             if c.source == SourceKind.FRAMEWORK_DEFAULT and r.source == SourceKind.FRAMEWORK_DEFAULT:
                 continue

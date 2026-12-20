@@ -1,4 +1,8 @@
-"""规则集测试：覆盖全部 12 条 MVP 规则的正例、反例、POSSIBLE 区间不确定例与 suppress 校验。"""
+"""规则集测试：覆盖全部 12 条 MVP 规则的正例、反例、POSSIBLE 区间不确定例与 suppress 校验。
+
+约定（P0-3）：规则测试禁止只用手工构造绕过真实提取路径；涉及框架默认值/UNKNOWN 的规则
+（如 CONNECT_READ_IMBALANCE、UNBOUNDED_WAIT）必须同时提供走 run_scan 真实提取路径的 e2e 用例。
+"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -23,6 +27,7 @@ from dda.model import (
     TimeoutPolicy,
     TimeValue,
 )
+from dda.pipeline import run_scan
 from dda.rules import evaluate_rules
 
 
@@ -158,3 +163,59 @@ def test_timelimiter_unit_cycle_bypass_and_suppress():
     assert "INVALID_SUPPRESS" in rules_hit
     assert "FRONTEND_BYPASS_GATEWAY" in rules_hit
     assert sum(1 for f in fs if f.rule == "UNIT_SUSPICIOUS") == 2
+
+
+def _make_feign_module_repo(base: Path, order_yml: str) -> None:
+    (base / "order-service/src/main/resources").mkdir(parents=True)
+    (base / "order-service/src/main/resources/application.yml").write_text(order_yml, encoding="utf-8")
+    (base / "order-service/src/main/java/com/ex").mkdir(parents=True)
+    (base / "order-service/src/main/java/com/ex/PayClient.java").write_text(
+        'package com.ex;\n'
+        'import org.springframework.cloud.openfeign.FeignClient;\n'
+        'import org.springframework.web.bind.annotation.GetMapping;\n'
+        '@FeignClient(name = "payment-service")\n'
+        'public interface PayClient { @GetMapping("/pay") String pay(); }\n',
+        encoding="utf-8",
+    )
+    (base / "order-service/pom.xml").write_text("<project><artifactId>order-service</artifactId></project>", encoding="utf-8")
+    (base / "payment-service/src/main/resources").mkdir(parents=True)
+    (base / "payment-service/src/main/resources/application.yml").write_text(
+        "spring:\n  application:\n    name: payment-service\n", encoding="utf-8"
+    )
+    (base / "payment-service/pom.xml").write_text("<project><artifactId>payment-service</artifactId></project>", encoding="utf-8")
+
+
+def test_feign_real_extraction_connect_read_imbalance_and_unbounded_wait(work_tmp):
+    # 1. 只配 readTimeout=800、不配 connectTimeout -> 真实提取路径触发 POSSIBLE CONNECT_READ_IMBALANCE
+    r_read_only = work_tmp / "feign_read_only"
+    _make_feign_module_repo(
+        r_read_only,
+        "spring:\n  application:\n    name: order-service\n  cloud:\n    openfeign:\n      client:\n        config:\n          default:\n            readTimeout: 800\n",
+    )
+    res1 = run_scan(r_read_only)
+    cri = [f for f in res1.findings if f.rule == "CONNECT_READ_IMBALANCE"]
+    assert len(cri) == 1
+    assert cri[0].certainty == "POSSIBLE"
+    assert cri[0].gate_eligible is False
+    assert "10000ms" in cri[0].message and "defaults.json" in cri[0].message
+    assert not [f for f in res1.findings if f.rule == "UNBOUNDED_WAIT"]
+
+    # 2. Feign 完全不配超时 -> 真实提取路径触发 POSSIBLE UNBOUNDED_WAIT
+    r_no_to = work_tmp / "feign_no_timeout"
+    _make_feign_module_repo(r_no_to, "spring:\n  application:\n    name: order-service\n")
+    res2 = run_scan(r_no_to)
+    uw = [f for f in res2.findings if f.rule == "UNBOUNDED_WAIT"]
+    assert len(uw) == 1
+    assert uw[0].certainty == "POSSIBLE"
+    assert uw[0].gate_eligible is False
+    assert "60000ms" in uw[0].message
+    assert res2.exit_code == 1  # 未核实默认导致 partial(1)，POSSIBLE 级不得触发阻断退出码 2
+
+    # 3. 反例：显式配齐 connect=300 / read=1000 -> 两条规则均不误报
+    r_healthy = work_tmp / "feign_healthy"
+    _make_feign_module_repo(
+        r_healthy,
+        "spring:\n  application:\n    name: order-service\n  cloud:\n    openfeign:\n      client:\n        config:\n          default:\n            connectTimeout: 300\n            readTimeout: 1000\n",
+    )
+    res3 = run_scan(r_healthy)
+    assert not [f for f in res3.findings if f.rule in ("CONNECT_READ_IMBALANCE", "UNBOUNDED_WAIT")]
