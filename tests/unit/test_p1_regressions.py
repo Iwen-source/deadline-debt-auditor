@@ -269,3 +269,48 @@ def test_p2_4_graph_read_error_discover_comment_and_sentinel_line(work_tmp, monk
     monkeypatch.setattr(Path, "read_text", fake_read_text)
     res_j = run_scan(repo_j, deterministic=True)
     assert any(u.kind == "PARSE_ERROR" and "Bad.java" in u.message for u in res_j.ctx.unresolved)
+
+
+def test_p1_2_exponential_backoff_not_truncated_for_large_attempts(work_tmp):
+    """锁定 P1-2 结论：有限大次数指数退避完整展开，不截断、不低估。"""
+    repo = work_tmp / "exp-backoff-10"
+    _write(repo, "order/src/main/resources/application.yml", """
+spring:
+  application: {name: order}
+  cloud:
+    openfeign:
+      client:
+        config:
+          default: {connect-timeout: 100, read-timeout: 500}
+resilience4j:
+  retry:
+    instances:
+      prod:
+        max-attempts: 10
+        wait-duration: 100ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+""")
+    _write(repo, "order/src/main/java/demo/App.java", """
+package demo;
+import io.github.resilience4j.retry.annotation.Retry;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.stereotype.Service;
+import org.springframework.web.bind.annotation.GetMapping;
+@FeignClient(name = "prod")
+interface ProdClient { @GetMapping("/p") String p(); }
+@Service
+class Svc {
+    private final ProdClient c;
+    Svc(ProdClient c) { this.c = c; }
+    @Retry(name = "prod")
+    public String get() { return c.p(); }
+}
+""")
+    _write(repo, "prod/src/main/resources/application.yml", "spring:\n  application: {name: prod}\n")
+    res = run_scan(repo, deterministic=True)
+    cm = next(iter(res.metrics_map.values()))
+    em = cm.edges[0]
+    rp = res.ctx.graph.edges[em.edge_id].retries[0]
+    assert len(rp.backoff_ms) == 9
+    assert em.backoff_total.lo == 51100 and em.backoff_total.hi == 51100

@@ -232,8 +232,10 @@ def solve_for_chains(
             orig_deadline = edge.timeout.total_deadline
             if orig_deadline is not None:
                 had_shared_deadline = True
+                # 保留原边共享 total_deadline 结构，仅将建议单次上限写入 total_per_attempt，避免混用口径
                 edge.timeout = TimeoutPolicy(
-                    total_deadline=TimeValue(Interval.exact(advice.suggested_cap_ms), SourceKind.EXPLICIT),
+                    total_per_attempt=TimeValue(Interval.exact(advice.suggested_cap_ms), SourceKind.EXPLICIT),
+                    total_deadline=orig_deadline,
                     label=edge.timeout.label,
                 )
             else:
