@@ -337,6 +337,19 @@ def check_no_backoff_jitter(ctx: ScanContext, chains: list[Chain], metrics_map: 
         for rp in edge.retries:
             if rp.attempts.hi <= 1:
                 continue
+            if not rp.backoff_applicable:
+                out.append(
+                    Finding(
+                        rule="NO_BACKOFF_JITTER",
+                        severity="INFO",
+                        certainty="DEFINITE" if rp.attempts.lo > 1 else "POSSIBLE",
+                        edge_ids=[edge.id],
+                        message=f"{caller.name} -> {callee.name} ({rp.mechanism}): 该重试机制本身无退避配置项（风险在于重试本身）",
+                        evidence=list(dict.fromkeys(rp.evidence)),
+                        suggestion="LoadBalancer/Ribbon 重试不支持退避；如需带退避的重试请关闭该层并改由 Resilience4j 控制。",
+                    )
+                )
+                continue
             no_delay = (not rp.backoff_ms) or all(b.hi == 0 for b in rp.backoff_ms)
             if no_delay:
                 out.append(

@@ -57,6 +57,7 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
                             source=src,
                             evidence=evs,
                             order=60,
+                            backoff_applicable=False,
                         )
                     )
 
@@ -103,6 +104,7 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
                                 source=src,
                                 evidence=evs,
                                 order=60,
+                                backoff_applicable=False,
                             )
                         )
 

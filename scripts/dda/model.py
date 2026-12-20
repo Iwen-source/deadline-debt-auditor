@@ -84,6 +84,7 @@ class RetryPolicy:
     endpoints: list[str] | None = None  # 只对这些 Endpoint(“METHOD path”) 生效；None = 整条边
     order: int = 50                     # 嵌套顺序：小 = 外层
     conditions: list[str] = field(default_factory=list)
+    backoff_applicable: bool = True     # False 表示机制本身无退避配置项（如 LoadBalancer / Ribbon）
 
     def applies(self, mc: str, edge_methods: set[str | None]) -> bool:
         """该机制在方法类 mc 下是否会重试。"""

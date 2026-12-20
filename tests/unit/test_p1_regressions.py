@@ -63,3 +63,72 @@ spring:
     gw_edge2 = next(e for e in res_short.ctx.graph.edges.values() if e.kind == "GW_SVC")
     assert gw_edge2.retries[0].attempts.has_inf
     assert any(u.kind == "UNVERIFIED_DEFAULT" for u in res_short.ctx.unresolved)
+
+
+def test_p1_4_lb_ribbon_no_backoff_is_info_while_r4j_zero_delay_stays_med(work_tmp):
+    # 1. LB 重试无退避配置项 -> NO_BACKOFF_JITTER 降为 INFO 并注明机制无退避配置项
+    repo_lb = work_tmp / "lb-retry"
+    _write(repo_lb, "order/pom.xml", "<project><dependencies><dependency><artifactId>spring-retry</artifactId></dependency></dependencies></project>")
+    _write(repo_lb, "order/src/main/resources/application.yml", """
+spring:
+  application: {name: order}
+  cloud:
+    openfeign:
+      client:
+        config:
+          default: {connect-timeout: 200, read-timeout: 1000}
+    loadbalancer:
+      retry:
+        enabled: true
+        max-retries-on-same-service-instance: 0
+        max-retries-on-next-service-instance: 1
+""")
+    _write(repo_lb, "order/src/main/java/demo/P.java", """
+package demo;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.GetMapping;
+@FeignClient(name = "prod")
+interface ProdClient { @GetMapping("/p") String p(); }
+""")
+    _write(repo_lb, "prod/src/main/resources/application.yml", "spring:\n  application: {name: prod}\n")
+    res_lb = run_scan(repo_lb, deterministic=True)
+    nbj_lb = [f for f in res_lb.findings if f.rule == "NO_BACKOFF_JITTER"]
+    assert len(nbj_lb) == 1
+    assert nbj_lb[0].severity == "INFO"
+    assert "无退避配置项" in nbj_lb[0].message
+
+    # 2. 反例：Resilience4j 显式 0ms 退避 -> 仍报 MED
+    repo_r4j = work_tmp / "r4j-zero"
+    _write(repo_r4j, "order/src/main/resources/application.yml", """
+spring:
+  application: {name: order}
+  cloud:
+    openfeign:
+      client:
+        config:
+          default: {connect-timeout: 200, read-timeout: 1000}
+resilience4j:
+  retry:
+    instances:
+      prod: {max-attempts: 3, wait-duration: 0ms}
+""")
+    _write(repo_r4j, "order/src/main/java/demo/App.java", """
+package demo;
+import io.github.resilience4j.retry.annotation.Retry;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.stereotype.Service;
+import org.springframework.web.bind.annotation.GetMapping;
+@FeignClient(name = "prod")
+interface ProdClient { @GetMapping("/p") String p(); }
+@Service
+class Svc {
+    private final ProdClient c;
+    Svc(ProdClient c) { this.c = c; }
+    @Retry(name = "prod")
+    public String get() { return c.p(); }
+}
+""")
+    _write(repo_r4j, "prod/src/main/resources/application.yml", "spring:\n  application: {name: prod}\n")
+    res_r4j = run_scan(repo_r4j, deterministic=True)
+    nbj_r4j = [f for f in res_r4j.findings if f.rule == "NO_BACKOFF_JITTER"]
+    assert any(f.severity == "MED" and "无退避延迟" in f.message for f in nbj_r4j)
