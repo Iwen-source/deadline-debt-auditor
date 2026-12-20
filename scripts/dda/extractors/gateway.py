@@ -169,23 +169,25 @@ def _extract_filters_retries(ctx: ScanContext, svc: Service, prefix: str) -> lis
                 parts = [x.strip() for x in arg_str.split(",")] if arg_str else []
                 if parts and parts[0].isdigit():
                     n = int(parts[0]) + 1
+                    attempts = Interval.exact(n, (ev.id,))
                     src = shorthand.source
+                    evs_short = [ev]
                 else:
-                    n = int(defaults.raw("gateway.retry.retries")) + 1
-                    src = SourceKind.FRAMEWORK_DEFAULT
+                    attempts, src, d_evs, _ = resolve_count(ctx, None, add_initial=True, default_id="gateway.retry.retries")
+                    evs_short = [ev] + [e for e in d_evs if e != ev]
                 # Retry=retries,statuses,methods,series
                 methods = {parts[2].upper()} if len(parts) >= 3 and parts[2] else set(defaults.raw("gateway.retry.methods"))
                 out.append(
                     RetryPolicy(
                         mechanism="gateway-retry",
-                        attempts=Interval.exact(n, (ev.id,)),
+                        attempts=attempts,
                         backoff_ms=[],
                         jitter=False,
                         exponential=False,
                         applies_to_methods=methods,
                         confidence="HIGH",
                         source=src,
-                        evidence=[ev],
+                        evidence=evs_short,
                         order=20,
                     )
                 )
@@ -221,8 +223,16 @@ def _extract_filters_retries(ctx: ScanContext, svc: Service, prefix: str) -> lis
                     for k in range(cnt):
                         v = min(fb_ms * (fac ** k), mb_ms)
                         backoffs.append(Interval.exact(v, (ctx.ev(fb_res.evidence).id,)))
-                except (UnitError, ValueError):
-                    pass
+                except (UnitError, ValueError) as err:
+                    fb_ev = ctx.ev(fb_res.evidence)
+                    ctx.unresolved.append(
+                        Unresolved(
+                            "UNIT_ERROR",
+                            f"Gateway Retry backoff 解析失败 ({err})，退避时长按 UNKNOWN 处理",
+                            [fb_ev],
+                        )
+                    )
+                    backoffs = [Interval.unknown((fb_ev.id,))]
 
             out.append(
                 RetryPolicy(

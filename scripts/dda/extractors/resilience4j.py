@@ -189,8 +189,15 @@ def _build_retry_policies(ctx: ScanContext, svc: Service) -> dict[str, RetryPoli
         if maxw_res:
             try:
                 maxw, _ = parse_duration(maxw_res.value)
-            except UnitError:
-                pass
+            except UnitError as err:
+                mw_ev = ctx.ev(maxw_res.evidence)
+                ctx.unresolved.append(
+                    Unresolved(
+                        "UNIT_ERROR",
+                        f"Resilience4j exponential-max-wait-duration 解析失败 ({err})",
+                        [mw_ev],
+                    )
+                )
 
         cnt = max(0, int(attempts.hi if not attempts.has_inf else 5) - 1)
         backoffs: list[Interval] = []
