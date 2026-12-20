@@ -211,3 +211,27 @@ def test_p1_7_completeness_no_leaf_sources_is_none_not_100_percent(work_tmp):
     if res.chains:
         assert "无数据" in res.markdown
         assert "| 100% |" not in res.markdown
+
+
+def test_p1_8_diff_relevant_changes_distinguishes_unrelated_vs_evidence_edits(work_tmp):
+    import subprocess
+    from dda.diff import run_diff
+
+    repo = work_tmp / "diff-rel"
+    _write(repo, "svc/src/main/resources/application.yml", "spring:\n  application: {name: svc}\n  datasource:\n    hikari: {connection-timeout: 500}\nmybatis:\n  configuration:\n    default-statement-timeout: 1\n")
+    _write(repo, "README.md", "# demo\n")
+    subprocess.run(["git", "init"], cwd=repo, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, stdout=subprocess.PIPE)
+
+    # 仅改无关 README.md -> relevant_changes 应为 False
+    _write(repo, "README.md", "# demo updated\n")
+    d1, _, _ = run_diff(repo, "HEAD", deterministic=True)
+    assert d1["relevant_changes"] is False
+
+    # 修改参与证据的 application.yml -> relevant_changes 应为 True
+    _write(repo, "svc/src/main/resources/application.yml", "spring:\n  application: {name: svc}\n  datasource:\n    hikari: {connection-timeout: 800}\nmybatis:\n  configuration:\n    default-statement-timeout: 1\n")
+    d2, _, _ = run_diff(repo, "HEAD", deterministic=True)
+    assert d2["relevant_changes"] is True

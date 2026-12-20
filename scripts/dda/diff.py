@@ -202,6 +202,23 @@ def _compare_results(
     if possible_slo_breaches or analysis_regressions:
         exit_code = max(1, exit_code)
 
+    evidence_files = {
+        e.file.replace("\\", "/")
+        for res_side in (base, head)
+        for e in res_side.ctx.evidence.values()
+        if e.file and e.file != "defaults.json"
+    }
+    changed_norm = {f.replace("\\", "/") for f in changed_files}
+    has_relevant_changes = bool(
+        new_f
+        or worsened_f
+        or resolved_f
+        or deltas
+        or analysis_regressions
+        or possible_slo_breaches
+        or (changed_norm & evidence_files)
+    )
+
     data = {
         "base_scan_status": base_status,
         "head_scan_status": head_status,
@@ -209,7 +226,7 @@ def _compare_results(
         "head_unresolved": [u.to_json() for u in head.ctx.unresolved],
         "base_ref": base_ref,
         "base_sha": sha,
-        "relevant_changes": True,
+        "relevant_changes": has_relevant_changes,
         "changed_files": changed_files,
         "new_findings": [f.to_json() for f in new_f],
         "worsened_findings": [{"before": b.to_json(), "after": a.to_json()} for b, a in worsened_f],
