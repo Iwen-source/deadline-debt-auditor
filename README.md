@@ -139,6 +139,17 @@ python -m venv .venv
 .venv/Scripts/python.exe scripts/dda.py scan tests/fixtures/fx-basic --deterministic --out .dda/demo
 ```
 
+Linux / macOS（POSIX bash）等价命令：
+
+```bash
+git clone https://github.com/Iwen-source/deadline-debt-auditor.git ./deadline-debt-auditor
+cd ./deadline-debt-auditor
+python3 -m venv .venv
+.venv/bin/python -m pip install --cache-dir .cache/pip -r requirements.txt
+.venv/bin/python scripts/dda.py --version
+.venv/bin/python scripts/dda.py scan tests/fixtures/fx-basic --deterministic --out .dda/demo
+```
+
 打开 `.dda/demo/report.md`；自动化读取 `.dda/demo/report.json`。
 
 `fx-basic` 故意包含风险，退出码 **2** 是预期结果。示例的 GET 候选链为 `web-portal → gateway → order-service → product-service`，模型预算（慢服务端对齐口径）为 **6000–10000ms**（墙钟上界 **8000–10000ms**），网关僵尸时长 **2500ms**，潜在尝试放大 **3–6x**。这些是静态模型结果；动态 Retry-After、未核实的 SQL 默认值等会显示为分析缺口。
@@ -304,7 +315,7 @@ node tests/integration/axios_retry.mjs .dda/runtime
 ./tests/integration/spring/run.ps1
 ```
 
-GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 同时执行 Node 对照，另有 Java 17 共享 Feign 集成任务。人工项目验收记录及方法见 [验证说明](references/validation.md)。测试通过仅证明这些已验证行为，不代表任意项目、框架版本或生产负载均已覆盖。
+GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 同时执行 Node 对照（`request_oracle.py` 与 `axios_retry.mjs`），另有 Java 17 共享 Feign 集成（`shared-feign`）与 Resilience4j AOP 对照（`spring-aop`）任务。人工项目验收记录及方法见 [验证说明](references/validation.md)。测试通过仅证明这些已验证行为，不代表任意项目、框架版本或生产负载均已覆盖。
 
 ## 退出码与边界
 
