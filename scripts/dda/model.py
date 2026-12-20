@@ -261,14 +261,14 @@ class ChainMetrics:
     amplification: Interval
     edges: list[EdgeMetrics]
     max_zombie: Interval
-    completeness: float
+    completeness: float | None
     formula_trace: list[str]
     user_worst_wall: Interval | None = None
 
     def to_json(self) -> dict:
         d = {"chain_id": self.chain_id, "user_worst": self.user_worst.to_json(),
              "amplification": self.amplification.to_json(), "max_zombie": self.max_zombie.to_json(),
-             "completeness": round(self.completeness, 3),
+             "completeness": round(self.completeness, 3) if self.completeness is not None else None,
              "edges": [e.to_json() for e in self.edges], "formula_trace": self.formula_trace}
         if self.user_worst_wall is not None:
             d["user_worst_wall"] = self.user_worst_wall.to_json()

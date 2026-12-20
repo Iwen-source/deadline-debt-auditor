@@ -190,3 +190,24 @@ mybatis:
     redis_uw = [f for f in res.findings if f.rule == "UNBOUNDED_WAIT" and "redis" in f.message.lower()]
     assert len(redis_uw) == 1
     assert "Lettuce 默认 60s 假设" in redis_uw[0].message
+
+
+def test_p1_7_completeness_no_leaf_sources_is_none_not_100_percent(work_tmp):
+    from dda.calculator import compute_chain
+    from dda.graph import Graph
+    from dda.model import IDEMPOTENT, Chain, Node
+
+    g = Graph()
+    g.add_node(Node("svc:bare", "SVC", "bare"))
+    ch = Chain("c_bare", "svc:bare", ["svc:bare"], [], IDEMPOTENT)
+    cm = compute_chain(ch, g)
+    assert cm.completeness is None
+    assert cm.to_json()["completeness"] is None
+
+    # 真实扫描：仅有裸服务无出边无资源时，报告显示“无数据”而非 100%
+    repo = work_tmp / "bare-svc"
+    _write(repo, "bare/src/main/resources/application.yml", "spring:\n  application: {name: bare}\n")
+    res = run_scan(repo, deterministic=True)
+    if res.chains:
+        assert "无数据" in res.markdown
+        assert "| 100% |" not in res.markdown

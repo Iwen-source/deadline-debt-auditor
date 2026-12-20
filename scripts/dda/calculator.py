@@ -275,8 +275,8 @@ def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
     )
 
 
-def _completeness(sources: list[SourceKind]) -> float:
+def _completeness(sources: list[SourceKind]) -> float | None:
     if not sources:
-        return 1.0
+        return None
     known = sum(1 for s in sources if s != SourceKind.UNKNOWN)
     return known / len(sources)

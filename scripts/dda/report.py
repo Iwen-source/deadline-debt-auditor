@@ -238,9 +238,10 @@ def render_markdown(
             if any(len(ctx.graph.nodes[nid].resources) >= 2 for nid in c.nodes if nid in ctx.graph.nodes):
                 notes.append("资源串行求和为上界假设(A4)")
             wall_s = m.user_worst_wall.fmt() if m.user_worst_wall is not None else m.user_worst.fmt()
+            comp_s = f"{int(m.completeness * 100)}%" if m.completeness is not None else "无数据"
             lines.append(
                 f"| `{c.id}` | `{c.method_class}` | {p_str} | {m.user_worst.fmt()} | {wall_s} | "
-                f"{m.amplification.fmt('x')} | {m.max_zombie.fmt()} | {int(m.completeness * 100)}% | {'; '.join(notes)} |"
+                f"{m.amplification.fmt('x')} | {m.max_zombie.fmt()} | {comp_s} | {'; '.join(notes)} |"
             )
     lines.append("")
 
