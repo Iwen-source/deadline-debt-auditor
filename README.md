@@ -104,7 +104,7 @@ sequenceDiagram
 deadline-debt-auditor/
 ├── requirements.txt                 # 经验证的解析依赖
 ├── SKILL.md                         # Agent Skill 规范与审查工作流指令
-├── references/                      # 规则说明 (rules.md)、公式口径 (formulas.md)、框架默认值 (defaults.md)
+├── references/                      # 规则说明 (rules.md)、公式口径 (formulas.md)、框架默认值 (defaults.md)、实测验证 (validation.md, audits/)
 ├── scripts/
 │   ├── dda.py                       # CLI 入口脚本
 │   └── dda/
@@ -196,9 +196,9 @@ python3 -m venv .venv
 
 ## 相对地址如何关联后端
 
-`baseURL: '/api'` 本身不能证明请求会进入哪个服务。生产环境的反向代理和部署地址通常不在前端源码里，需要补充部署依据。
+`baseURL: '/api'` 本身不能证明生产反向代理如何转发。工具按以下优先级关联前端相对路径：
 
-可在业务项目的 `.dda.yml` 中显式声明，或通过 `--config` 指定独立文件：
+1. **显式部署映射（`RESOLVED`）**：在业务项目的 `.dda.yml` 中声明 `frontend_targets`，或通过 `--config` 指定独立文件：
 
 ```yaml
 frontend_targets:
@@ -207,9 +207,11 @@ frontend_targets:
     https://billing.example/api: billing-service
 ```
 
-映射按最长前缀和路径边界匹配，`/api` 不匹配 `/api2`。它仅为本次分析提供目标证据，不修改应用配置、超时或重试；不存在、重复或仍然动态的目标会保留诊断。
+2. **仓内网关路由表自动推断（`INFERRED`）**：未配置 `frontend_targets` 时，若相对路径与仓内唯一 Spring Cloud Gateway 的具体 `Path` 谓词（排除 `/**` 等根通配）匹配，会自动拼链并标记 `binding_status=INFERRED`（附带网关路由证据，不用于阻断退出码 `2`；若生产反代改写路径，请用 `frontend_targets` 覆盖）。
+3. **开发代理（显式 `--frontend-mode development`）**：仅开发联调模式读取相应环境文件及可静态理解的 Vite 开发代理；默认 production 不使用开发代理作为生产部署证据。
+4. **未匹配项（`UNKNOWN`）**：拼不上的路径不造边，保留 `UNKNOWN`，并在报告第 7 节自动输出可直接复制的 `.dda.yml` `frontend_targets` 模板引导。
 
-开发环境可以显式传入 `--frontend-mode development`，读取相应环境文件及可静态理解的 Vite 开发代理。默认 production 不使用开发代理作为生产部署证据。
+映射按最长前缀和路径边界匹配，`/api` 不匹配 `/api2`。它仅为本次分析提供目标证据，不修改应用配置、超时或重试；不存在、重复或仍然动态的目标会保留诊断。
 
 ## 报告怎么读
 
@@ -275,11 +277,11 @@ dsh plugin add github:Iwen-source/deadline-debt-auditor
 
 ```bash
 python -m pip install -r "<Skill安装目录>/requirements.txt"
-python "<Skill安装目录>/scripts/dda.py" --version  # 输出 dda 1.3.0
+python "<Skill安装目录>/scripts/dda.py" --version  # 输出 dda 1.4.0
 python "<Skill安装目录>/scripts/dda.py" scan "<项目目录>" --profile prod --out "<报告目录>"
 ```
 
-这里的 `python` 应指向已准备好的虚拟环境。注册技能成功只能证明 DSH 找到了说明文件；不能代替依赖检查或一次实际扫描。DSH 市场采用独立仓库审核收录，提交申请和正式上架是两个状态；GitHub 安装入口不依赖市场审核完成。
+这里的 `python` 应指向已准备好的虚拟环境。**宿主验证边界**：DSH 插件安装与 profile 配置树挂载已在本机 `dsh 0.3.0-rc.4`（隔离 `DSH_HOME`）完成实测（`dsh plugin add` + `--dump-config`），尚未在真实 LLM 对话中做端到端自动触发验证；Claude Code 宿主（`.claude-plugin/marketplace.json`）当前未经真实宿主安装实测，仅完成清单校验与 npm 打包搬移验证。注册技能成功只能证明宿主找到了说明文件，不能代替依赖检查或一次实际扫描。DSH 市场采用独立仓库审核收录，提交申请和正式上架是两个状态；GitHub 安装入口不依赖市场审核完成。
 
 ### 其他宿主
 
@@ -315,7 +317,7 @@ node tests/integration/axios_retry.mjs .dda/runtime
 ./tests/integration/spring/run.ps1
 ```
 
-GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 同时执行 Node 对照（`request_oracle.py` 与 `axios_retry.mjs`），另有 Java 17 共享 Feign 集成（`shared-feign`）与 Resilience4j AOP 对照（`spring-aop`）任务。人工项目验收记录及方法见 [验证说明](references/validation.md)。测试通过仅证明这些已验证行为，不代表任意项目、框架版本或生产负载均已覆盖。
+GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 同时执行 Node 对照（`request_oracle.py` 与 `axios_retry.mjs`），另有 `posix-readme-smoke`（Ubuntu 原生 `bash` 逐字执行本 README 的 POSIX 命令并校验退出码）、Java 17 共享 Feign 集成（`shared-feign`）与 Resilience4j AOP 对照（`spring-aop`）任务。当前 CI 未包含 macOS runner、覆盖率门禁与独立 linter。人工项目验收记录及全量逐条对账清单见 [验证说明](references/validation.md) 与 [cloud-hospital-checklist.md](references/audits/cloud-hospital-checklist.md)。测试通过仅证明这些已验证行为，不代表任意项目、框架版本或生产负载均已覆盖。
 
 ## 退出码与边界
 
@@ -334,13 +336,20 @@ GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 �
 - `metrics[].user_worst` 与 `metrics[].edges[].observed` 语义切换为**慢服务端对齐口径**（不含 `connect`）；原含 `connect` 的墙钟上界移至新增字段 `metrics[].user_worst_wall` 与 `metrics[].edges[].observed_wall`。
 - `metrics[].edges[]` 新增 `response_cap`（对齐口径响应上限，用于僵尸时长与 `BUDGET_OVERFLOW` 判定）与 `connect_cap`（连不上场景建连等待上限）。
 - `metrics[].completeness` 在链路无任何叶子配置来源时由 `1.0` 改为 `null`（Markdown 显示“无数据”）。
+- OpenFeign 5 项默认值（`feign.options.*` / `feign.retryer-default.*`，经 `feign-core:13.2.1` 字节码核实）升为 `corroborated` 后，未显式配置 Feign 超时的 `UNBOUNDED_WAIT` 由 `POSSIBLE`（不阻断）升为 `DEFINITE`（`gate_eligible=true`，可触发退出码 `2`）。
+
+### JSON Schema 1.3 → 1.4 迁移说明（v1.4.0）
+
+- `schema_version` 由 `"1.3"` 递增至 `"1.4"`。
+- `edges[].binding_status` 新增 `"INFERRED"`（前端相对路径由仓内唯一 Gateway 具体 `Path` 谓词自动匹配，不触发阻断）；`coverage` 新增 `inferred_bindings`，`unknown_bindings` 仅统计 `"UNKNOWN"` / `"AMBIGUOUS"`。
+- 前端 `callback-retry` / `loop-retry` 判定收紧（排除普通 `try/catch` UI helper 与 `for...of` 候选遍历误报）；`CALL_CYCLE` 改为按真实环路后缀去重；纯 JDBC 服务不再误标 `mybatis.default-statement-timeout`。
 
 目前不完整支持任意动态 JavaScript、复杂 Maven profiles / 外部父模型、反射及动态注入、跨类代理嵌套、WebClient / RestTemplate / JDK HttpClient 调用预算、完整串并行与取消传播。可识别的缺口会记录；这些边界内的运行行为仍需人工、追踪或实测补充。
 
-**真实项目实测已知限制**（基于 `cloud-hospital-ct-workbench` @ `8497400` 实测对账，详见 [references/validation.md](references/validation.md)）：
-- 前端有限解释器当前对普通 `try/catch` 降级与候选列表/地址故障转移循环存在较高误报（该项目中 `callback-retry` / `loop-retry` 误报占总 finding 的 `55.9%`，高于 `20%` 推广阈值，均被降级为 `POSSIBLE` 且 `gate_eligible=false`，不触发阻断退出码 `2`）。
-- 仅使用 `spring-boot-starter-jdbc`（无 MyBatis 依赖）的服务目前仍会附加 MyBatis 语句超时 UNKNOWN 项。
-- 前端使用相对路径 `/api` 且未提供 `.dda.yml` `frontend_targets` 时，绝大多数请求目标为 `UNKNOWN`（该项目中 `448/473` = `94.7%`），需补充部署映射才能形成完整端到端链。
+**真实项目实测与已知限制**（基于 `cloud-hospital-ct-workbench` @ `8497400` 100% 全量逐条对账，详见 [references/validation.md](references/validation.md) 与 [cloud-hospital-checklist.md](references/audits/cloud-hospital-checklist.md)）：
+- v1.4.0 复测共 222 条 finding：真问题 212 条（95.5%）、误报 10 条（**误报率 `4.5%`**，已压至 `< 20%` 推广门槛以下，较基线显著下降）；剩余 10 条误报集中在 `HomeMedicalRecord.vue:779-785` 的 `try/catch` 同参降级调用。
+- 前端请求 `UNKNOWN` 占比由基线 `94.7%`（448/473）降至 **`32.8%`（155/473）**（293 条由网关路由表匹配为 `INFERRED`）；剩余 155 条为动态 URL 表达式（107 条）与非网关直连路径（48 条），未凭空造边并在报告第 7 节提供 `.dda.yml` 配置模板。
+- 独立 `git grep` 反向查漏在已支持配置范围内未发现 P0 级漏报；未覆盖项为已报 `BLINDSPOT` 的 JDK `HttpClient`（2 服务）与 Sentinel（2 服务）及上述 155 条 `UNKNOWN` 前端请求。
 
 - [模型与假设](references/formulas.md)
 - [规则及配置示例](references/rules.md)

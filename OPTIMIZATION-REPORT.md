@@ -140,3 +140,13 @@
 3. **插件真实宿主安装**：`dsh plugin add github:...` 与 Claude 插件真实宿主安装未实测（仅验证了 `npm pack` 搬移与适配器注册）。
 4. **POSIX 命令原生验证**：README 新增的 bash 命令在 Windows 11 环境编写，待 Linux/macOS 环境实跑确认。
 5. **安全扫描**：本次改动全程未发现疑似密钥或硬编码凭据。
+
+---
+
+## 8. 终轮收口状态（v1.4.0 / schema 1.4）
+
+以上第一轮记录保持历史原貌，后续两轮已完成全部剩余清账（与 `README.md`、`references/validation.md` 一致）：
+- **真实项目全量对账与误报压降**：已完成 `cloud-hospital-ct-workbench` @ `8497400` 100% 逐条核对并入仓（`references/audits/cloud-hospital-checklist.md`）；v1.4.0 误报率由基线 49.6%（粗粒度 55.9%）压降至 **4.5%（10/222）**，前端 `UNKNOWN` 占比由 **94.7%** 降至 **32.8%（155/473）**。
+- **POSIX 命令原生验证**：已在 `.github/workflows/tests.yml` 新增 `posix-readme-smoke`（Ubuntu 原生 `bash` 逐字执行 README 命令并校验退出码）。
+- **宿主插件安装**：DSH 插件安装与配置树挂载已在本机 `dsh 0.3.0-rc.4`（隔离 `DSH_HOME`）完成实测；真实 LLM 会话自动触发与 Claude Code 宿主安装仍挂账并已在 `README.md` 显式标注。
+- **CI 边界**：当前 CI（7 jobs，含 `posix-readme-smoke`）仍未包含 macOS runner、覆盖率门禁与独立 linter，已在 `README.md` 如实声明。
