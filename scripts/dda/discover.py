@@ -107,4 +107,6 @@ def detect_versions(root: Path, modules: list[Module]) -> VersionInfo:
 
 
 def has_dep(pom_text: str, artifact: str) -> bool:
-    return f"<artifactId>{artifact}</artifactId>" in pom_text.replace(" ", "")
+    """检查 pom.xml 中是否声明指定 artifactId（先剥离 XML 注释，避免注释误判）。"""
+    cleaned = re.sub(r"<!--.*?-->", "", pom_text, flags=re.S)
+    return f"<artifactId>{artifact}</artifactId>" in cleaned.replace(" ", "")

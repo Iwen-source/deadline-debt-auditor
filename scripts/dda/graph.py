@@ -22,6 +22,7 @@ class Service:
     version: VersionInfo | None = None
     _java: list[JavaFile] | None = None
     identity: str = ''
+    java_read_errors: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def node_id(self) -> str:
@@ -31,11 +32,11 @@ class Service:
         if self._java is None:
             self._java = []
             for p in self.module.java_files:
+                rel = p.relative_to(root).as_posix()
                 try:
-                    self._java.append(JavaFile(p.read_text(encoding="utf-8", errors="replace"),
-                                               p.relative_to(root).as_posix()))
-                except OSError:
-                    pass
+                    self._java.append(JavaFile(p.read_text(encoding="utf-8", errors="replace"), rel))
+                except OSError as err:
+                    self.java_read_errors.append((rel, str(err)))
         return self._java
 
 

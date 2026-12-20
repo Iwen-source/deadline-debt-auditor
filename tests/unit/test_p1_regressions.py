@@ -235,3 +235,37 @@ def test_p1_8_diff_relevant_changes_distinguishes_unrelated_vs_evidence_edits(wo
     _write(repo, "svc/src/main/resources/application.yml", "spring:\n  application: {name: svc}\n  datasource:\n    hikari: {connection-timeout: 800}\nmybatis:\n  configuration:\n    default-statement-timeout: 1\n")
     d2, _, _ = run_diff(repo, "HEAD", deterministic=True)
     assert d2["relevant_changes"] is True
+
+
+def test_p2_4_graph_read_error_discover_comment_and_sentinel_line(work_tmp, monkeypatch):
+    from dda.discover import has_dep
+
+    # 1. discover.has_dep 不应命中被 XML 注释掉的 artifactId
+    commented_pom = "<project><!-- <artifactId>spring-retry</artifactId> --></project>"
+    assert has_dep(commented_pom, "spring-retry") is False
+    active_pom = "<project>\n<dependencies>\n<dependency>\n<artifactId>spring-cloud-starter-alibaba-sentinel</artifactId>\n</dependency>\n</dependencies>\n</project>"
+    assert has_dep(active_pom, "spring-cloud-starter-alibaba-sentinel") is True
+
+    # 2. blindspots Sentinel 证据使用真实行号（第 4 行），不再恒为 1
+    repo_s = work_tmp / "sentinel-line"
+    _write(repo_s, "svc/pom.xml", active_pom)
+    _write(repo_s, "svc/src/main/resources/application.yml", "spring:\n  application: {name: svc}\n")
+    res_s = run_scan(repo_s, deterministic=True)
+    s_u = next(u for u in res_s.ctx.unresolved if u.kind == "BLINDSPOT" and "Sentinel" in u.message)
+    assert s_u.evidence[0].line == 4
+
+    # 3. graph.py 读取 Java 文件抛 OSError 时记 PARSE_ERROR gap，不再静默跳过
+    repo_j = work_tmp / "unreadable-java"
+    _write(repo_j, "svc/src/main/resources/application.yml", "spring:\n  application: {name: svc}\n")
+    bad_java = repo_j / "svc/src/main/java/demo/Bad.java"
+    _write(repo_j, "svc/src/main/java/demo/Bad.java", "package demo; class Bad {}")
+    orig_read_text = Path.read_text
+
+    def fake_read_text(self, *args, **kwargs):
+        if self.name == "Bad.java":
+            raise OSError("simulated unreadable java")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    res_j = run_scan(repo_j, deterministic=True)
+    assert any(u.kind == "PARSE_ERROR" and "Bad.java" in u.message for u in res_j.ctx.unresolved)

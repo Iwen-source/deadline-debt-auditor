@@ -282,6 +282,9 @@ def run_scan(
         record_model_gap('MAVEN_MODEL_GAP', rel, f'{rel}/pom.xml'.lstrip('/'), message)
     for svc in ctx.services.values():
         ctx.unresolved.extend(svc.props.unresolved)
+        for rel, err_msg in dict.fromkeys(svc.java_read_errors):
+            ev = ctx.ev(Evidence(rel, 0, "java_read", rel))
+            ctx.unresolved.append(Unresolved("PARSE_ERROR", f"{svc.name}: 无法读取 Java 文件 {rel} ({err_msg})", [ev], svc.node_id))
 
     if entries:
         missing = [entry for entry in entries if not select_entries(ctx.graph, [entry])]

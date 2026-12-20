@@ -59,8 +59,22 @@ def extract_blindspots(ctx: ScanContext) -> None:
             ))
 
         # 2) Sentinel 依赖提示
-        if has_dep(svc.module.pom_text, "spring-cloud-starter-alibaba-sentinel") or ps.has_prefix("spring.cloud.sentinel"):
-            ev = Evidence(f"{svc.module.rel}/pom.xml".lstrip("/"), 1, "sentinel", "spring-cloud-starter-alibaba-sentinel")
+        has_sentinel_dep = has_dep(svc.module.pom_text, "spring-cloud-starter-alibaba-sentinel")
+        has_sentinel_prop = ps.has_prefix("spring.cloud.sentinel")
+        if has_sentinel_dep or has_sentinel_prop:
+            if has_sentinel_dep:
+                pom_rel = f"{svc.module.rel}/pom.xml".lstrip("/")
+                needle = "spring-cloud-starter-alibaba-sentinel"
+                idx = svc.module.pom_text.find(needle)
+                line_no = svc.module.pom_text.count("\n", 0, idx) + 1 if idx >= 0 else 0
+                ev = Evidence(pom_rel, line_no, "sentinel", needle)
+            else:
+                first_key = next((k for k in ps.entries if k == "spring.cloud.sentinel" or k.startswith("spring.cloud.sentinel.")), None)
+                if first_key is not None:
+                    pe = ps.entries[first_key]
+                    ev = Evidence(pe.file, pe.line, "sentinel", f"{pe.key}={pe.raw}")
+                else:
+                    ev = Evidence(f"{svc.module.rel}/pom.xml".lstrip("/"), 0, "sentinel", "spring.cloud.sentinel")
             ctx.ev(ev)
             ctx.unresolved.append(
                 Unresolved("BLINDSPOT", f"{svc.name}: 启用了 Sentinel，慢调用熔断规则未计入超时上限（MVP 盲区）", [ev], svc.node_id)
