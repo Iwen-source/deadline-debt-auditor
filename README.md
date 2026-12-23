@@ -38,45 +38,43 @@ api.post('/chat', data)
 ### 1. Skill 与静态分析引擎分层架构
 
 ```mermaid
-flowchart TB
-    classDef entry fill:#1E3A8A,stroke:#60A5FA,color:#FFFFFF,stroke-width:1.5px
-    classDef ingest fill:#0F766E,stroke:#5EEAD4,color:#FFFFFF,stroke-width:1.5px
-    classDef ext fill:#3730A3,stroke:#818CF8,color:#FFFFFF,stroke-width:1.5px
-    classDef core fill:#7C2D12,stroke:#FDBA74,color:#FFFFFF,stroke-width:1.5px
-    classDef out fill:#14532D,stroke:#4ADE80,color:#FFFFFF,stroke-width:1.5px
+flowchart LR
+    User["开发者 / Agent 宿主"] --> Entry
 
     subgraph Entry["入口与协同层"]
-        SK["SKILL.md<br/>Agent 审查流程编排"]:::entry
-        CLI["scripts/dda.py &amp; dda/cli.py<br/>scan / diff / explain / --slo / --extra-config"]:::entry
+        SK["SKILL.md<br/>审查工作流与结果解读"]
+        DSH["dsh/index.js<br/>DSH / Claude Code 插件注册"]
+        CLI["scripts/dda.py &amp; dda/cli.py<br/>scan / diff / explain"]
+        SK -.->|"指导调用"| CLI
+        DSH -.->|"挂载技能"| SK
     end
 
-    subgraph Ingest["发现与配置解析层"]
-        DISC["discover.py &amp; maven.py &amp; config.py<br/>模块发现 / 逐模块版本 / .dda.yml 与依赖可见性"]:::ingest
-        PARSE["props.py / defaults.py / java_index.py / js_analysis.py<br/>配置合并 · 框架默认值表 · Tree-sitter 语法与符号"]:::ingest
+    CLI --> Ingest
+
+    subgraph Ingest["发现与解析层 (scripts/dda/)"]
+        DISC["discover.py &amp; maven.py &amp; config.py<br/>模块发现 · 依赖可见性 · .dda.yml"]
+        PARSE["props.py / defaults.py / java_index.py / js_analysis.py<br/>配置合并 · 默认值表 · Tree-sitter 符号分析"]
+        DISC --> PARSE
     end
 
-    subgraph Extractors["7 类框架配置提取器 (scripts/dda/extractors/)"]
-        E1["frontend_axios.py<br/>axios / axios-retry"]:::ext
-        E2["gateway.py<br/>Spring Cloud Gateway"]:::ext
-        E3["feign.py &amp; loadbalancer.py<br/>OpenFeign / LoadBalancer"]:::ext
-        E4["resilience4j.py<br/>Retry / TimeLimiter"]:::ext
-        E5["resources.py &amp; blindspots.py<br/>线程/连接池 · 盲区标记"]:::ext
+    PARSE --> Ext
+
+    subgraph Ext["框架提取器 (dda/extractors/)"]
+        E1["frontend_axios.py<br/>axios / axios-retry"]
+        E2["gateway.py &amp; feign.py &amp; loadbalancer.py<br/>Gateway · OpenFeign · LoadBalancer"]
+        E3["resilience4j.py &amp; resources.py &amp; blindspots.py<br/>Retry / TimeLimiter · 资源池 · 盲区"]
     end
 
-    subgraph Engine["图构建、区间预算模型与规则求解"]
-        GR["graph.py &amp; chains.py &amp; analysis.py<br/>服务依赖图 · 候选链枚举 · 因果缺口传播"]:::core
-        CALC["interval.py &amp; calculator.py<br/>区间耗时上下界 · 退避与重试乘积"]:::core
-        RULE["rules.py &amp; solver.py &amp; diff.py<br/>证据边界 · 风险判定 · 有条件预算求解 · Git 对比"]:::core
+    Ext --> Engine
+
+    subgraph Engine["图构建、区间预算与求解"]
+        GR["graph.py &amp; chains.py &amp; analysis.py<br/>候选依赖图 · 因果缺口传播"]
+        CALC["interval.py &amp; calculator.py<br/>耗时上下界 · 退避与重试乘积"]
+        RULE["rules.py &amp; solver.py &amp; diff.py<br/>风险判定 · 预算求解 · Git 对比"]
+        GR --> CALC --> RULE
     end
 
-    subgraph Output["证据锚定交付层"]
-        REP["report.py<br/>report.md (逐跳推导) + report.json (结构化证据)"]:::out
-    end
-
-    SK -.指导调用.-> CLI
-    CLI --> DISC --> PARSE
-    PARSE --> E1 & E2 & E3 & E4 & E5
-    E1 & E2 & E3 & E4 & E5 --> GR --> CALC --> RULE --> REP
+    RULE --> REP["report.py<br/>report.md (逐跳推导) + report.json (源码证据)"]
 ```
 
 ### 2. 跨层超时预算与重试放大模型示意
