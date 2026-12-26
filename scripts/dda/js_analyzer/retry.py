@@ -1,16 +1,40 @@
 """前端重试识别：axios-retry、自定义拦截器、有界循环重试、一次重调回调与定时器退避。"""
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import math
+from typing import Any
 
 from ..interval import Interval
 from ..model import RetryPolicy, SourceKind
-from .syntax import UNKNOWN, Env, Function, Instance, child, descendants
+from .state import AnalysisState
+from .syntax import (
+    UNKNOWN,
+    Env,
+    Function,
+    Instance,
+    Module,
+    child,
+    descendants,
+    function_params,
+)
 
 
-class RetryMixin:
-    def _detect_callback_retry_targets(self, body, handler, env, mod) -> set[str]:
+class RetryAnalyzer:
+    def __init__(
+        self,
+        state: AnalysisState,
+        eval_value: Callable[[Any, Env, Module, str], Any],
+        eval_statement: Callable[[Any, Env, Module], Any],
+    ):
+        self.state = state
+        self._eval_value = eval_value
+        self._eval_statement = eval_statement
+
+    def detect_callback_retry_targets(
+        self, body: Any, handler: Any, env: Env, mod: Module
+    ) -> set[str]:
         """识别 try/catch 中同参重调的高阶回调，避免普通降级或 UI helper 误报。"""
         if not handler:
             return set()
@@ -32,16 +56,19 @@ class RetryMixin:
                 if target.type == "identifier" and name in try_calls:
                     args_text = mod.text(child(c, "arguments")).strip()
                     catch_calls.setdefault(name, set()).add(args_text)
-        repeated = set()
+        repeated: set[str] = set()
         for name, c_args in catch_calls.items():
             # 同一回调以相同参数（或均无参）重调才视为重试；明显不同参数视为降级调用
             if try_calls[name] & c_args:
                 repeated.add(name)
         return repeated
 
-    def _handle_axios_retry_call(self, n, args, args_node, env, mod) -> None:
+    def handle_axios_retry_call(
+        self, n: Any, args: list[Any], args_node: Any, env: Env, mod: Module
+    ) -> None:
+        st = self.state
         if args and args[0] == ("builtin", "axios"):
-            args[0] = self.default_instance(mod)
+            args[0] = st.default_instance(mod)
         if args and isinstance(args[0], Instance):
             from ..extractors.frontend_axios import _parse_axios_retry
 
@@ -52,13 +79,13 @@ class RetryMixin:
             constants = {
                 k: (
                     str(v).lower() if isinstance(v, bool) else str(v),
-                    self.evidence(mod, n, k),
+                    st.evidence(mod, n, k),
                 )
                 for k, v in env.items()
                 if isinstance(v, (str, int, float, bool))
             }
             rp = _parse_axios_retry(
-                self.ctx, raw, self.evidence(mod, n, "axios-retry"), constants
+                st.ctx, raw, st.evidence(mod, n, "axios-retry"), constants
             )
             inst.retries.append(rp)
             opts = args[1] if len(args) > 1 else {}
@@ -69,21 +96,24 @@ class RetryMixin:
             )
             inst.reset = reset if isinstance(reset, bool) else None
             if inst.reset is None:
-                self.gap(
+                st.gap(
                     mod,
                     n,
                     "DYNAMIC_RETRY",
                     "axios-retry shouldResetTimeout 无法静态求值",
                 )
         else:
-            self.gap(
+            st.gap(
                 mod,
                 n,
                 "DYNAMIC_RETRY",
                 f"axios-retry 目标实例无法解析: {mod.text(args_node)}",
             )
 
-    def _handle_interceptor_retry_call(self, n, fn, args, env, mod) -> None:
+    def handle_interceptor_retry_call(
+        self, n: Any, fn: Any, args: list[Any], env: Env, mod: Module
+    ) -> None:
+        st = self.state
         root = fn
         while root and root.type == "member_expression":
             root = child(root, "object")
@@ -96,7 +126,7 @@ class RetryMixin:
             for callback in callbacks
             for c in descendants(callback.node)
         ):
-            ev = self.evidence(mod, n, "custom interceptor retry")
+            ev = st.evidence(mod, n, "custom interceptor retry")
             instance.retries.append(
                 RetryPolicy(
                     "custom-interceptor",
@@ -112,26 +142,34 @@ class RetryMixin:
                     conditions=["拦截器重新发出请求，终止和错误条件需核对"],
                 )
             )
-            self.gap(
+            st.gap(
                 mod,
                 n,
                 "DYNAMIC_RETRY",
                 "自定义响应拦截器重新发送请求，次数与条件无法证明",
             )
 
-    def retry_policy(self, attempts, node, env, mod, mechanism):
-        ev = self.evidence(mod, node, mechanism)
+    def retry_policy(
+        self,
+        attempts: int | None,
+        node: Any,
+        env: Env,
+        mod: Module,
+        mechanism: str,
+    ) -> RetryPolicy:
+        st = self.state
+        ev = st.evidence(mod, node, mechanism)
         conditions = [
             "停止重试条件: " + mod.text(child(c, "condition")).strip("()")
             for c in descendants(node)
             if c.type == "if_statement"
         ]
-        delays = []
+        delays: list[Interval] = []
         # 捕获局部退避变量；调用仅检查 await 的参数，不执行等待。
         local = Env(env)
         for c in descendants(node):
             if c.type in ("lexical_declaration", "variable_declaration"):
-                self.statement(c, local, mod)
+                self._eval_statement(c, local, mod)
             if (
                 c.type == "await_expression"
                 and c.named_children
@@ -147,9 +185,9 @@ class RetryMixin:
             has_wait = any(c.type == "await_expression" for c in descendants(node))
             if has_wait:
                 delays = [Interval.unknown()]
-                self.gap(mod, node, "DYNAMIC_RETRY", "重试等待无法静态求值")
+                st.gap(mod, node, "DYNAMIC_RETRY", "重试等待无法静态求值")
         if attempts is None:
-            self.gap(mod, node, "DYNAMIC_RETRY", "循环重试次数或终止条件无法证明")
+            st.gap(mod, node, "DYNAMIC_RETRY", "循环重试次数或终止条件无法证明")
         return RetryPolicy(
             mechanism,
             Interval(1, attempts if attempts is not None else float("inf")),
@@ -164,28 +202,32 @@ class RetryMixin:
             conditions=conditions,
         )
 
-    def delay_bound(self, call, env, mod):
+    def delay_bound(self, call: Any, env: Env, mod: Module) -> Interval | None:
         """只有可追踪到定时器的等待才解释为退避，不按函数名或首参数猜。"""
-        target = self.value(child(call, "function"), env, mod)
+        target = self._eval_value(child(call, "function"), env, mod, "")
         args = child(call, "arguments").named_children
         local = Env(env)
         owner = mod
-        nodes = [call]
+        nodes: list[Any] = [call]
         if isinstance(target, Function):
             owner = target.module
             local = Env(target.env)
-            for i, param in enumerate(self.params(target)):
+            for i, param in enumerate(function_params(target)):
                 key = owner.text(
                     child(param, "left") or child(param, "pattern") or param
                 )
-                local[key] = self.value(args[i], env, mod) if i < len(args) else UNKNOWN
+                local[key] = (
+                    self._eval_value(args[i], env, mod, "")
+                    if i < len(args)
+                    else UNKNOWN
+                )
             body = child(target.node, "body")
             if body is not None:
                 for stmt in body.named_children:
                     if stmt.type in ("lexical_declaration", "variable_declaration"):
-                        self.statement(stmt, local, owner)
+                        self._eval_statement(stmt, local, owner)
             nodes = list(descendants(body)) if body is not None else []
-        bounds = []
+        bounds: list[Interval] = []
         for node in nodes:
             if node.type != "call_expression":
                 continue
@@ -197,16 +239,16 @@ class RetryMixin:
                 continue
             arguments = child(node, "arguments").named_children
             if len(arguments) > 1:
-                value = self.value(arguments[1], local, owner)
+                value = self._eval_value(arguments[1], local, owner, "")
                 if isinstance(value, (int, float)) and value >= 0:
-                    bounds.append(Interval.exact(value))
+                    bounds.append(Interval.exact(float(value)))
                 elif isinstance(value, Interval):
                     bounds.append(value)
         if not bounds:
             return None
         return Interval(min(b.lo for b in bounds), max(b.hi for b in bounds))
 
-    def render_config(self, value):
+    def render_config(self, value: Any) -> str:
         """仅将已解析配置传给既有 axios-retry 语义解释器，不求值代码字符串。"""
         if isinstance(value, dict):
             return (
@@ -219,16 +261,17 @@ class RetryMixin:
         if isinstance(value, Function):
             return value.module.text(value.node)
         if isinstance(value, tuple) and value[0] == "builtin":
-            return value[1]
+            return str(value[1])
         if isinstance(value, (str, bool, int, float)) or value is None:
             return json.dumps(value)
         return "DYNAMIC"
 
-    def loop_policy(self, n, env, mod):
+    def loop_policy(self, n: Any, env: Env, mod: Module) -> RetryPolicy | None:
+        st = self.state
         handler = next((x for x in descendants(n) if x.type == "catch_clause"), None)
         if not handler:
             if any(x.type == "call_expression" for x in descendants(n)):
-                self.gap(
+                st.gap(
                     mod,
                     n,
                     "DYNAMIC_RETRY",
@@ -243,7 +286,7 @@ class RetryMixin:
             x.type in ("return_statement", "break_statement")
             for x in descendants(success_body)
         ):
-            self.gap(
+            st.gap(
                 mod, n, "DYNAMIC_RETRY", "循环缺少成功后停止的结构，不能证明为失败重试"
             )
             return None
@@ -270,25 +313,39 @@ class RetryMixin:
             )
             if used_in_try or not used_in_catch_await:
                 return None
-        count = None
+        count: int | None = None
         condition = child(n, "condition")
         if condition and condition.type == "binary_expression":
             left, right = child(condition, "left"), child(condition, "right")
-            start, limit = self.value(left, env, mod), self.value(right, env, mod)
+            start = self._eval_value(left, env, mod, "")
+            limit = self._eval_value(right, env, mod, "")
             op_node = condition.child_by_field_name("operator")
             op = mod.text(op_node) if op_node else mod.text(condition.children[1])
             update = child(n, "increment")
-            same_counter = update and mod.text(
-                child(update, "argument") or child(update, "left")
-            ) == mod.text(left)
+            same_counter = bool(
+                update
+                and mod.text(child(update, "argument") or child(update, "left"))
+                == mod.text(left)
+            )
             upd_op = update.child_by_field_name("operator") if update else None
-            upd_op_text = mod.text(upd_op) if upd_op else (mod.text(update.children[1]) if update and len(update.children) > 1 else "")
-            unit_increment = update and (
-                ("++" in mod.text(update))
-                or (
-                    update.type == "augmented_assignment_expression"
-                    and upd_op_text == "+="
-                    and self.value(child(update, "right"), env, mod) == 1
+            upd_op_text = (
+                mod.text(upd_op)
+                if upd_op
+                else (
+                    mod.text(update.children[1])
+                    if update and len(update.children) > 1
+                    else ""
+                )
+            )
+            unit_increment = bool(
+                update
+                and (
+                    ("++" in mod.text(update))
+                    or (
+                        update.type == "augmented_assignment_expression"
+                        and upd_op_text == "+="
+                        and self._eval_value(child(update, "right"), env, mod, "") == 1
+                    )
                 )
             )
             if (

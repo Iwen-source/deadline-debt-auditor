@@ -1,22 +1,36 @@
 """前端模块加载、import/export 解析、tsconfig/jsconfig 别名与 Vite 开发代理读取。"""
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
-import re
 from pathlib import Path
+import re
+from typing import Any
 
 from ..javasrc import mask as strip_c_comments
-from .syntax import UNKNOWN, Env, Module, child
+from .state import AnalysisState
+from .syntax import UNKNOWN, Env, Module, child, parse_source
 
 
-class ImportMixin:
-    def _proxy_rules(self):
+class ModuleLoader:
+    def __init__(
+        self,
+        state: AnalysisState,
+        eval_value: Callable[[Any, Env, Module, str], Any],
+        eval_statement: Callable[[Any, Env, Module], Any],
+    ):
+        self.state = state
+        self._eval_value = eval_value
+        self._eval_statement = eval_statement
+
+    def load_proxy_rules(self) -> dict[str, Any]:
         """开发代理只在显式 development 模式应用；不运行配置文件。"""
-        if self.ctx.cfg.get("frontend_mode") not in ("development", "dev"):
+        st = self.state
+        if st.ctx.cfg.get("frontend_mode") not in ("development", "dev"):
             return {}
         for filename in ("vite.config.ts", "vite.config.js", "vite.config.mjs"):
-            path = self.app.path / filename
-            if not path.exists() or not path.resolve().is_relative_to(self.ctx.root):
+            path = st.app.path / filename
+            if not path.exists() or not path.resolve().is_relative_to(st.ctx.root):
                 continue
             mod = self.module(path)
             config = mod.exports.get("default", UNKNOWN)
@@ -25,17 +39,18 @@ class ImportMixin:
                 return server.get("proxy", {}) if isinstance(server, dict) else {}
         return {}
 
-    def _aliases(self):
-        aliases = {}
+    def load_aliases(self) -> dict[str, Path]:
+        st = self.state
+        aliases: dict[str, Path] = {}
         for name in ("tsconfig.json", "jsconfig.json"):
-            p = self.app.path / name
-            if p.exists() and p.resolve().is_relative_to(self.ctx.root):
+            p = st.app.path / name
+            if p.exists() and p.resolve().is_relative_to(st.ctx.root):
                 try:
                     raw_text = p.read_text(encoding="utf-8")
                     no_comments, _ = strip_c_comments(raw_text)
                     cleaned = re.sub(r",(\s*[}\]])", r"\1", no_comments)
                     data = json.loads(cleaned)
-                    base = self.app.path / data.get("compilerOptions", {}).get(
+                    base = st.app.path / data.get("compilerOptions", {}).get(
                         "baseUrl", "."
                     )
                     for key, paths in (
@@ -46,7 +61,7 @@ class ImportMixin:
                                 base / paths[0].removesuffix("*")
                             ).resolve()
                 except (ValueError, OSError, TypeError):
-                    self.gap(
+                    st.gap(
                         None,
                         None,
                         "IMPORT_CONFIG",
@@ -54,33 +69,35 @@ class ImportMixin:
                     )
         return aliases
 
-    def module(self, path):
+    def module(self, path: Path) -> Module:
+        st = self.state
         path = path.resolve()
-        if path in self.modules:
-            mod = self.modules[path]
+        if path in st.modules:
+            mod = st.modules[path]
             if mod.loading:
-                self.gap(
+                st.gap(
                     mod,
                     mod.tree.root_node,
                     "DYNAMIC_CODE",
                     "循环模块导入，相关符号无法证明",
                 )
             return mod
-        src, tree = self._parse_source(path)
+        src, tree = parse_source(st.parsers, path)
         env = Env()
         # 兼容全局 axios 脚本；显式 import 的词法绑定会覆盖。
         env["axios"] = ("builtin", "axios")
         env["axiosRetry"] = ("builtin", "axiosRetry")
         mod = Module(path, src, tree, env)
-        self.modules[path] = mod
+        st.modules[path] = mod
         if tree.root_node.has_error:
-            self.gap(
+            st.gap(
                 mod, tree.root_node, "PARSE_ERROR", f"{path.name}: JS/TS 语法解析不完整"
             )
         self.load(mod)
         return mod
 
-    def resolve_module(self, mod, spec):
+    def resolve_module(self, mod: Module, spec: Any) -> Any:
+        st = self.state
         if spec in ("axios", "axios-retry"):
             return ("builtin", "axios" if spec == "axios" else "axiosRetry")
         if not isinstance(spec, str):
@@ -91,7 +108,7 @@ class ImportMixin:
             hit = next(
                 (
                     (key, val)
-                    for key, val in self.aliases.items()
+                    for key, val in st.aliases.items()
                     if spec.startswith(key)
                 ),
                 None,
@@ -110,7 +127,7 @@ class ImportMixin:
                 for ext in (".ts", ".js", ".tsx", ".jsx", ".mjs")
             ),
         ):
-            if p.is_file() and p.resolve().is_relative_to(self.ctx.root):
+            if p.is_file() and p.resolve().is_relative_to(st.ctx.root):
                 if p.suffix not in (
                     ".js",
                     ".mjs",
@@ -122,18 +139,19 @@ class ImportMixin:
                 ):
                     return UNKNOWN
                 return self.module(p)
-        self.gap(
+        st.gap(
             mod, mod.tree.root_node, "UNRESOLVED_IMPORT", f"本地导入 {spec} 无法解析"
         )
         return UNKNOWN
 
-    def load(self, mod):
+    def load(self, mod: Module) -> None:
+        st = self.state
         if mod.loaded or mod.loading:
             return
         mod.loading = True
         for n in mod.tree.root_node.named_children:
             if n.type == "import_statement":
-                spec = self.value(child(n, "source"), mod.env, mod)
+                spec = self._eval_value(child(n, "source"), mod.env, mod, "")
                 imported = self.resolve_module(mod, spec)
                 clause = next(
                     (c for c in n.named_children if c.type == "import_clause"), None
@@ -150,7 +168,7 @@ class ImportMixin:
                                 isinstance(imported, Module)
                                 and "default" not in imported.exports
                             ):
-                                self.gap(
+                                st.gap(
                                     mod,
                                     item,
                                     "UNRESOLVED_IMPORT",
@@ -161,13 +179,14 @@ class ImportMixin:
                                 imported.exports
                                 if isinstance(imported, Module)
                                 else imported
-                                if isinstance(imported, tuple) and imported[0] == "builtin"
+                                if isinstance(imported, tuple)
+                                and imported[0] == "builtin"
                                 else UNKNOWN
                             )
                         else:
-                            for field in item.named_children:
-                                name = mod.text(child(field, "name"))
-                                local = mod.text(child(field, "alias")) or name
+                            for field_node in item.named_children:
+                                name = mod.text(child(field_node, "name"))
+                                local = mod.text(child(field_node, "alias")) or name
                                 mod.env[local] = (
                                     imported.exports.get(name, UNKNOWN)
                                     if isinstance(imported, Module)
@@ -177,9 +196,9 @@ class ImportMixin:
                                     isinstance(imported, Module)
                                     and name not in imported.exports
                                 ):
-                                    self.gap(
+                                    st.gap(
                                         mod,
-                                        field,
+                                        field_node,
                                         "UNRESOLVED_IMPORT",
                                         f"导入 {spec} 的 {name} 导出不存在或无法求值",
                                     )
@@ -187,9 +206,9 @@ class ImportMixin:
             declaration = child(n, "declaration") if n.type == "export_statement" else n
             if declaration and declaration.type == "function_declaration":
                 name = mod.text(child(declaration, "name"))
-                mod.env[name] = self.function(declaration, mod.env, mod, name)
+                mod.env[name] = st.make_function(declaration, mod.env, mod, name)
         for n in mod.tree.root_node.named_children:
             if n.type == "function_declaration":
                 continue
-            self.statement(n, mod.env, mod)
+            self._eval_statement(n, mod.env, mod)
         mod.loading, mod.loaded = False, True

@@ -1,17 +1,21 @@
-"""前端分析器包：组合语法解析、import 解析、重试识别、封装跟踪与路由绑定。"""
+"""前端分析器包：组合显式状态、模块加载、重试分析、表达式求值与路由绑定。"""
 from __future__ import annotations
 
-from ..model import Evidence, Unresolved
-from .binding import BindingMixin
-from .imports import ImportMixin
-from .retry import RetryMixin
+from typing import Any
+
+from ..discover import FrontendApp
+from ..graph import ScanContext
+from .binding import RequestBinder
+from .expressions import ExpressionEvaluator
+from .imports import ModuleLoader
+from .retry import RetryAnalyzer
+from .state import AnalysisState
 from .syntax import (
     UNKNOWN,
     Env,
     Function,
     Instance,
     Module,
-    SyntaxMixin,
     Unknown,
     arithmetic,
     child,
@@ -19,57 +23,79 @@ from .syntax import (
     descendants,
     union,
 )
-from .tracker import TrackerMixin
+from .tracker import ExecutionTracker
 
 
-class FrontendAnalyzer(
-    SyntaxMixin,
-    ImportMixin,
-    RetryMixin,
-    TrackerMixin,
-    BindingMixin,
-):
-    def __init__(self, ctx, app, env_values, node_id: str | None = None):
-        self.parsers = create_parsers()
-        self.ctx, self.app, self.env_values = ctx, app, env_values
-        self.node_id = node_id or f"fe:{app.name}"
-        self.modules = {}
-        self.instances = []
-        self.functions = []
-        self.called = set()
-        self.stack = []
-        self.call_scopes = []
-        self.call_evidence = []
-        self.policies = []
-        self.callback_retry_hooks = []
-        self.context_gaps = []
-        self.records = {}
-        self.record_instances = {}
-        self.request_count = 0
-        self.steps = 0
-        self.default_instances = {}
-        self.global_axios_instance = None
-        self.aliases = self._aliases()
-        self.proxy_rules = self._proxy_rules()
+class FrontendAnalyzer:
+    """基于组合架构的前端请求与重试分析器。"""
 
-    def evidence(self, mod, node, key, note=""):
-        return self.ctx.ev(
-            Evidence(
-                mod.path.relative_to(self.ctx.root).as_posix(),
-                node.start_point.row + 1,
-                key,
-                mod.text(node)[:180],
-                note,
-            )
+    def __init__(
+        self,
+        ctx: ScanContext,
+        app: FrontendApp,
+        env_values: dict[str, tuple[Any, Any]],
+        node_id: str | None = None,
+    ):
+        self.state = AnalysisState(
+            ctx=ctx,
+            app=app,
+            env_values=env_values,
+            node_id=node_id or f"fe:{app.name}",
+            parsers=create_parsers(),
         )
+        self.binder = RequestBinder(self.state)
+        self.tracker = ExecutionTracker(self.state, self.binder)
+        self.retry = RetryAnalyzer(
+            self.state,
+            eval_value=self.tracker.value,
+            eval_statement=self.tracker.statement,
+        )
+        self.loader = ModuleLoader(
+            self.state,
+            eval_value=self.tracker.value,
+            eval_statement=self.tracker.statement,
+        )
+        self.tracker.attach(self.loader.resolve_module, self.retry)
+        self.state.aliases = self.loader.load_aliases()
+        self.state.proxy_rules = self.loader.load_proxy_rules()
 
-    def gap(self, mod, node, kind, message):
-        ev = [self.evidence(mod, node, kind)] if mod and node else []
-        self.ctx.unresolved.append(Unresolved(kind, message, ev, self.app.name))
+    def run(self) -> dict[str, int]:
+        st = self.state
+        for path in st.app.src_files:
+            try:
+                self.loader.module(path)
+            except OSError:
+                st.gap(None, None, "PARSE_ERROR", f"源码文件 {path.name} 无法读取")
+        # 公共函数与框架回调可能由运行时调用，保留其请求；已被具体调用实例化的函数不再套缺省参数重复计算。
+        index = 0
+        while index < len(st.functions) and index < 3000:
+            f = st.functions[index]
+            index += 1
+            if (str(f.module.path), f.node.start_byte) not in st.called:
+                self.tracker.invoke(f, [])
+        if index >= 3000:
+            st.gap(None, None, "DYNAMIC_CODE", "前端函数分析数量达到上限")
+        for inst in st.instances:
+            if not inst.used:
+                # 只声明客户端时仍提供配置盘点；关联不明会保持 partial。
+                self.binder.record_request(
+                    inst, UNKNOWN, None, {}, inst.node, inst.module
+                )
+        for key, edge in st.records.items():
+            inst = st.record_instances[key]
+            edge.analysis_gaps = list(dict.fromkeys([*edge.analysis_gaps, *inst.gaps]))
+            st.ctx.graph.add_edge(edge)
+        return self.binder.build_stats()
 
 
 __all__ = [
+    "AnalysisState",
+    "ExecutionTracker",
+    "ExpressionEvaluator",
     "FrontendAnalyzer",
+    "ModuleLoader",
+    "RequestBinder",
+    "RetryAnalyzer",
     "UNKNOWN",
     "Unknown",
     "Env",
