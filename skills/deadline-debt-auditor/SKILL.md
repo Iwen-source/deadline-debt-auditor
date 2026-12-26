@@ -9,9 +9,9 @@ description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运�
 
 ## 工作流
 
-先定位本 Skill 的安装根目录（包含本文件、`scripts/`、`references/` 和 `requirements.txt`），下文 `<skill_dir>` 均指这个目录，不是被审查项目。DSH 插件会提供绝对安装路径；其他宿主按技能文件位置确定。扫描前确认使用 Python 3.10+，并已在宿主授权的环境安装 `requirements.txt`；插件被发现不等于 Python 依赖已准备好。
+先定位本工具包的安装根目录（包含 `scripts/`、`references/` 和 `requirements.txt`；本文件位于 `<skill_dir>/skills/deadline-debt-auditor/SKILL.md`，即向上两级为 `<skill_dir>`），下文 `<skill_dir>` 均指该包根目录，不是被审查项目。DSH 插件会提供绝对安装路径；其他宿主按 `SKILL.md` 位置定位。扫描前确认使用 Python 3.10+，并已在宿主授权的环境安装 `requirements.txt`；插件被发现不等于 Python 依赖已准备好。
 
-先查看构建模块、实际 HTTP 入口和客户端类型，确定环境与部署依据。需要完整依赖时安装本 Skill 的 `requirements.txt`，使用宿主已授权的虚拟环境与缓存位置。不要执行被审查项目的 JS、构建脚本或任意表达式来推断配置。
+先查看构建模块、实际 HTTP 入口和客户端类型，确定环境与部署依据。需要完整依赖时安装本工具包的 `requirements.txt`，使用宿主已授权的虚拟环境与缓存位置。不要执行被审查项目的 JS、构建脚本或任意表达式来推断配置。
 
 1. 运行扫描，明确业务仓库、环境与入口（写入被审查仓库 `<repo>/.dda/report` 前请先征得用户确认，或优先使用仓外/临时目录作为 `--out`）：
 
@@ -72,7 +72,7 @@ scan / explain 读取业务源码和配置；scan 写报告到 `--out`，diff �
 
 `0` 为受支持范围扫描完整且未触发相应风险门禁；`1` 为警告或扫描不完整；`2` 为有阻断依据的风险达阈值，或 Diff 新增 / 恶化的确定 SLO 超限；`3` 为参数、路径或执行错误。`--fail-on none` 不消除扫描不完整的警告。
 
-- [模型、区间与假设](references/formulas.md)
-- [规则与配置示例](references/rules.md)
-- [默认值及核实状态](references/defaults.md)
-- [通用验收矩阵与真实执行对照](references/validation.md)
+- [模型、区间与假设](../../references/formulas.md)
+- [规则与配置示例](../../references/rules.md)
+- [默认值及核实状态](../../references/defaults.md)
+- [通用验收矩阵与真实执行对照](../../references/validation.md)

@@ -10,8 +10,11 @@ const registered = new WeakSet()
 export const name = 'deadline-debt-auditor'
 export const inject = ['skills']
 
+const SKILL_REL_PATH = ['skills', 'deadline-debt-auditor', 'SKILL.md']
+
 export function loadSkill(packageDir = PACKAGE_DIR) {
-  const text = readFileSync(resolve(packageDir, 'SKILL.md'), 'utf8')
+  const skillPath = resolve(packageDir, ...SKILL_REL_PATH)
+  const text = readFileSync(skillPath, 'utf8')
   const match = FRONTMATTER.exec(text)
   if (!match) throw new Error('SKILL.md 缺少 frontmatter')
   const meta = {}
@@ -29,7 +32,7 @@ export function loadSkill(packageDir = PACKAGE_DIR) {
     description: meta.description,
     whenToUse: meta.description,
     source: 'custom',
-    path: resolve(packageDir, 'SKILL.md'),
+    path: skillPath,
     resourceBase: { kind: 'directory', path: resolve(packageDir) },
     invocation: { modelInvocable: true, userInvocable: true },
     content: location + text.slice(match[0].length),

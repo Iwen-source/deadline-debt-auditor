@@ -1,4 +1,4 @@
-"""发现：Maven 模块、Spring 服务、网关、Vue 前端、Spring Boot/Cloud 版本。"""
+"""发现：Maven 模块、Spring 服务、网关、axios 前端应用（JS/TS/Vue）、Spring Boot/Cloud 版本。"""
 from __future__ import annotations
 
 import fnmatch

@@ -1,7 +1,7 @@
 # deadline-debt-auditor 优化交付说明（OPTIMIZATION-REPORT）
 
 - **基准仓库与版本**：`https://github.com/Iwen-source/deadline-debt-auditor` @ `8a5917e`（v1.2.0）
-- **执行工作区**：`D:\Gemini\Antigravity\workspace\deadline-debt-auditor-opt`（独立干净克隆，未改动原本地目录 `deadline-debt-auditor`）
+- **执行工作区**：独立干净克隆工作区（未改动原本地目录）
 - **范围冻结声明（P2-1）**：本次交付严格遵守功能冻结要求，未新增提取器、未新增规则、未新增子系统，未拆分或重写 `scripts/dda/js_analysis.py`，未放宽证据规则或使用特判凑数。
 - **P0 闭环状态**：P0-1、P0-2、P0-3 全部验证属实、完成修复并通过全量回归与验收对账。
 
@@ -146,7 +146,7 @@
 ## 8. 终轮收口状态（v1.4.0 / schema 1.4）
 
 以上第一轮记录保持历史原貌，后续两轮已完成全部剩余清账（与 `README.md`、`references/validation.md` 一致）：
-- **真实项目全量对账与误报压降**：已完成 `cloud-hospital-ct-workbench` @ `8497400` 100% 逐条核对并入仓（`references/audits/cloud-hospital-checklist.md`）；v1.4.0 误报率由基线 49.6%（粗粒度 55.9%）压降至 **4.5%（10/222）**，前端 `UNKNOWN` 占比由 **94.7%** 降至 **32.8%（155/473）**。
+- **匿名多模块项目回归与误报收紧**：已在一套脱敏的内部多模块 Spring Cloud + axios 项目上完成定向回归（原始项目信息与逐条清单已撤下脱敏，详见 `references/validation.md`），验证了 `callback-retry` / `loop-retry` 误报收紧与网关 `INFERRED` 匹配效果；单项目回归结果不作为通用准确率承诺。
 - **POSIX 命令原生验证**：已在 `.github/workflows/tests.yml` 新增 `posix-readme-smoke`（Ubuntu 原生 `bash` 逐字执行 README 命令并校验退出码）。
 - **宿主插件安装**：DSH 插件安装与配置树挂载已在本机 `dsh 0.3.0-rc.4`（隔离 `DSH_HOME`）完成实测；真实 LLM 会话自动触发与 Claude Code 宿主安装仍挂账并已在 `README.md` 显式标注。
 - **CI 边界**：当前 CI（7 jobs，含 `posix-readme-smoke`）仍未包含 macOS runner、覆盖率门禁与独立 linter，已在 `README.md` 如实声明。

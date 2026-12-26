@@ -46,36 +46,22 @@ Client 只合成网络响应以避免访问外网；注册、装配、配置绑�
 
 原有 `tests/integration/spring` 保留 Resilience4j AOP 对照。
 
-## 真实项目独立实测对账（2026-12-20，含基线与复测对照）
+## 匿名多模块项目定向回归观察（v1.3.0 → v1.4.0）
 
-- **目标项目**：`cloud-hospital-ct-workbench` @ `8497400`（真实多模块 Spring Boot 3.2.4 / Spring Cloud 2023.0.1 + Vue 3 / axios 项目，含 `hospital-platform` 5 个微服务 + `ct-workbench` 1 个后端 + 2 个前端）
-- **运行命令**：`python scripts/dda.py scan E:\项目\cloud-hospital-ct-workbench --out <仓外目录>`（只读扫描，未修改目标仓）
-- **对账方法**：**100% 全量逐条核对**（非抽样），基线 127 条与复测 222 条的逐条 `file:line` 判定、以及先不看工具报告的独立 `git grep` 反向查漏清单均已入仓：[cloud-hospital-checklist.md](audits/cloud-hospital-checklist.md)。
+> 说明：以下为作者在单一内部多模块 Spring Boot 3.2 / Spring Cloud 2023 + axios 项目上的脱敏前后对照记录（原始仓库名称、提交号、文件路径与逐条清单不公开入仓）。单项目样本仅用于定位误报模式与验证规则改进方向，**不能作为通用准确率或误报率指标**。
 
-### 新旧实测对比
+### 规则与绑定改进点（v1.4.0）
 
-| 指标 | 基线（v1.3.0 @ `a956aba`） | 复测（v1.4.0） | 变化说明 |
-|---|---|---|---|
-| `scan_status` / `exit_code` | `partial` / `1` | `partial` / `2` | `6fb7eca` 将 OpenFeign 默认值升为 `corroborated` 后，`appointment-service` 5 条 Feign `UNBOUNDED_WAIT` 由 `POSSIBLE` 升为 `HIGH/DEFINITE` 并触发门禁 `2`（基线扫描早于 `6fb7eca`） |
-| 崩溃 / 解析错误 | 0 / 0 | 0 / 0 | 稳定无回归 |
-| 前端请求绑定（共 473 条） | `RESOLVED` 25 / `INFERRED` 0 / **`UNKNOWN` 448 (94.7%)** | `RESOLVED` 25 / `INFERRED` 293 / **`UNKNOWN` 155 (32.8%)** | 通过仓内 `gateway-service` 路由表 `Path` 谓词唯一匹配 293 条 `/api/v1/**`（标 `INFERRED`，不触发阻断），`UNKNOWN` 下降 **61.9 个百分点** |
-| Finding 总数 | 127 | 222 | 293 条前端请求拼通网关后暴露 146 条此前被 `UNKNOWN` 遮蔽的真实 `BUDGET_OVERFLOW` + 2 条去重后的服务级 `CALL_CYCLE` |
-| **真问题数** | 64（上一轮粗粒度记 56；本轮逐条核实发现 `Login.vue:283` 8 条 `loginWithRetry` 为真实 POST 重试） | **212 (95.5%)** | 9× Hikari/Redis + 5× Feign `UNBOUNDED_WAIT`(DEFINITE) + 173× `BUDGET_OVERFLOW` + 2× `CALL_CYCLE` + 15× 429 `NO_BACKOFF_JITTER` + 8× `Login.vue:283` |
-| **误报数 / 误报率** | 63 / 49.6%（上一轮粗粒度记 71 / 55.9%） | **10 / 4.5%** | 清除 53 条误报（`try/catch` UI helper 与 `for...of` 候选遍历全归零），**低于 `< 20%` 推广门槛** |
+1. **收紧 `callback-retry`（`js_analyzer/retry.py`）**：仅当 `try`/`catch` 以相同参数重调同一高阶回调且该回调本身实际发出 HTTP 请求时，才对该回调调用点挂载 `callback-retry`；避免 `try`/`catch` 共用普通 UI/状态辅助函数污染整个 `try` 块。
+2. **收紧 `loop-retry`（`js_analyzer/retry.py`）**：`for...of`/`for...in` 遍历候选 ID 或多地址故障转移，以及无重试信号的下标遍历加空 `catch`，不再判为 `loop-retry`。
+3. **网关路由表自动推断 + `CALL_CYCLE` 环路去重**：前端相对路径唯一匹配仓内 Spring Cloud Gateway 具体 `Path` 谓词（排除 `/**` 等根通配）时标为 `INFERRED`（不用于门禁阻断）；`CALL_CYCLE` 提取真实环路后缀去重，避免多个前端入口重复刷屏同一服务环。
+4. **纯 JDBC 服务 MyBatis 误标修正（`extractors/resources.py`）**：仅声明 `spring-boot-starter-jdbc`、无 MyBatis 依赖的服务不再误标 `mybatis.default-statement-timeout`（仍保留 JDBC 语句超时 `UNKNOWN`）。
 
-### 判定规则变更与剩余项逐类归因
+### 该样本暴露的已知边界
 
-1. **收紧 `callback-retry`（`js_analysis.py`）**：改为仅当 `try`/`catch` 以相同参数重调同一高阶回调且该回调本身实际发出 HTTP 请求时，才仅对该回调调用点挂载 `callback-retry`；不再因 `try`/`catch` 共用 UI/状态 helper（如 `ScheduleManage.vue:1641-1665`、`TriageAssistantPanel.vue:327-347`、`settings.js:127-143`）污染整个 `try` 块。
-2. **收紧 `loop-retry`（`js_analysis.py`）**：`for...of`/`for...in` 遍历候选 ID 或多地址故障转移（`HomeMedicalRecord.vue:842-871`、`workstation.js:242-252`）及无重试信号的下标遍历+空 `catch` 不再判为 `loop-retry`。
-3. **网关路由表自动推断 + `CALL_CYCLE` 环路去重**：前端相对路径唯一匹配仓内 Gateway 具体 `Path` 谓词时标为 `INFERRED`（不用于门禁阻断）；`CALL_CYCLE` 提取真实环路后缀去重（避免 127 条前端入口重复刷屏同一 `appointment-service <-> clinical-service` 环）。
-4. **纯 JDBC 服务 MyBatis 误标修正（`resources.py`）**：`ct-rebuild-backend` 与 `ct-service` 仅有 `spring-boot-starter-jdbc`、无 MyBatis 依赖，不再误标 `mybatis.default-statement-timeout`（仍诚实保留 JDBC 语句超时 `UNKNOWN`）。
-5. **剩余 10 条误报归因**：全部集中在 `hospital-platform/frontend/src/views/physician/HomeMedicalRecord.vue:779-785`（2× `NON_IDEMPOTENT_RETRY` + 8× `NO_BACKOFF_JITTER`），原因为 `try` 的 `else` 分支与 `catch` 降级分支均调用了 `createDraftRecord(appointmentId)` / `loadCtContext()`，被静态判为同参重调。
-6. **剩余 155 条 `UNKNOWN` 前端请求归因**：
-   - **107 条（69.0%）动态 URL 表达式**：`hospital-frontend` 88 条 + `ct-rebuild-frontend` 19 条，URL 来自运行时变量/拼接，静态不可求值；
-   - **20 条（12.9%）非网关 `/api/...` 相对路径**：`ct-rebuild-frontend` 18 条 + `hospital-frontend` 2 条，目标为独立后端而非 `gateway-service` 路由表前缀；
-   - **28 条（18.1%）裸服务路径或外部 Python 服务路径**：如 `/clinical-service/...` (9)、`/trame/...` (6)、`/health` (4) 等。
-   - 以上 155 条均未凭空造边，报告第 7 节自动输出 `.dda.yml` `frontend_targets` 可复制引导模板。
-7. **反向查漏结论口径**：基于独立 `git grep` 清单（见 [cloud-hospital-checklist.md](audits/cloud-hospital-checklist.md) 表 A），在工具已支持且已覆盖的配置范围（Gateway / OpenFeign / Hikari / Redis / MyBatis / axios 及手写重试）内**未发现 P0 级漏报**；未覆盖部分为已报 `BLINDSPOT` 的 JDK `HttpClient`（2 服务）与 Sentinel（2 服务），以及上述 155 条 `UNKNOWN` 目标前端请求。
+- **`try/catch` 同参降级误报**：当 `try` 内某分支与 `catch` 降级分支恰好以相同参数调用同一业务函数时，静态规则仍可能将其识别为 `callback-retry`。
+- **无法静态绑定的前端请求**：动态拼接 URL 表达式、非网关直连相对路径与外部独立服务路径会保持 `UNKNOWN`（不凭空造边），由报告第 7 节输出 `.dda.yml` `frontend_targets` 模板供按需补充。
+- **未支持客户端**：JDK `HttpClient`、Sentinel 等会以 `BLINDSPOT` 诚实提示，不纳入预算计算。
 
 ## 项目抽样核对（作者自述，未经独立复核）
 

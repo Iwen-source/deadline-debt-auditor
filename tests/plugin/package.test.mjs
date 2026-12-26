@@ -48,11 +48,12 @@ test('真实 npm 包搬到含中文和空格的目录后，技能与 Python 报�
       'pack', '--json', '--ignore-scripts', '--pack-destination', scratch,
       '--cache', resolve(root, '.cache/npm')], { cwd: root, encoding: 'utf8' }))[0]
     const files = new Set(packed.files.map(file => file.path))
-    for (const required of ['SKILL.md', 'requirements.txt', 'scripts/dda.py',
+    for (const required of ['skills/deadline-debt-auditor/SKILL.md', 'requirements.txt', 'scripts/dda.py',
       'scripts/dda/js_analysis.py', 'scripts/dda/java_index.py', 'references/formulas.md',
       'dsh/index.js', 'cordis.patch.yml', '.claude-plugin/plugin.json', 'LICENSE']) {
       assert.ok(files.has(required), `安装包缺少 ${required}`)
     }
+    assert.ok(!files.has('SKILL.md'), 'SKILL.md 应位于 skills/deadline-debt-auditor/ 而非包根目录')
     assert.ok(![...files].some(file => /(^|\/)(\.git|\.dda|node_modules|tests|__pycache__)(\/|$)|\.pyc$/u.test(file)))
     const destination = join(scratch, '安装 后的包')
     mkdirSync(destination)
@@ -64,8 +65,10 @@ test('真实 npm 包搬到含中文和空格的目录后，技能与 Python 报�
     const module = await import(pathToFileURL(join(installed, 'dsh/index.js')).href)
     const skill = module.loadSkill()
     assert.ok(skill.content.includes(installed.replaceAll('\\', '/')))
-    assert.equal(skill.path, join(installed, 'SKILL.md'))
+    assert.equal(skill.path, join(installed, 'skills', 'deadline-debt-auditor', 'SKILL.md'))
     assert.deepEqual(skill.resourceBase, { kind: 'directory', path: installed })
+    const claudePlugin = JSON.parse(readFileSync(join(installed, '.claude-plugin/plugin.json'), 'utf8'))
+    assert.deepEqual(claudePlugin.skills, ['./skills/'])
     const out = join(scratch, 'report')
     const result = spawnSync(process.env.DDA_TEST_PYTHON || 'python', [
       join(installed, 'scripts/dda.py'), 'scan', join(root, 'tests/fixtures/fx-basic'),

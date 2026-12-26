@@ -37,7 +37,7 @@ def _add_common_scan_args(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     ver_str = f"dda {__version__}"
-    parser = argparse.ArgumentParser(prog="dda.py", description="deadline-debt-auditor：Spring Cloud + Vue 超时链债务审计器")
+    parser = argparse.ArgumentParser(prog="dda.py", description="deadline-debt-auditor：Spring Cloud + axios 超时链债务审计器")
     parser.add_argument("--version", action="version", version=ver_str)
     sub = parser.add_subparsers(dest="cmd")
 

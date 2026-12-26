@@ -1,4 +1,4 @@
-"""前端 Vue / JS / TS axios 与重试提取（axios.create、defaults.timeout、.env、axios-retry、自定义拦截器重试）。"""
+"""前端 axios（JS / TS / Vue script）与重试提取（axios.create、defaults.timeout、.env、axios-retry、自定义拦截器重试）。"""
 
 from __future__ import annotations
 

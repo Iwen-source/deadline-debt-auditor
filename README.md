@@ -4,7 +4,7 @@
 
 把项目交给它，可以得到：哪个请求用了什么超时、哪些地方会重试、配置来自哪里，以及需要一起检查的上下游预算。输出 Markdown 和 JSON，支持相对 Git 基线比较修改。
 
-它由两部分组成：`SKILL.md` 指导 AI 如何审查，Python 引擎负责提取配置和计算。适合代码评审、超时排查、上线前配置核查。
+它由两部分组成：`skills/deadline-debt-auditor/SKILL.md` 指导 AI 如何审查，Python 引擎负责提取配置和计算。适合代码评审、超时排查、上线前配置核查。
 
 ## 看一个具体例子
 
@@ -42,7 +42,7 @@ flowchart LR
     User["开发者 / Agent 宿主"] --> Entry
 
     subgraph Entry["入口与协同层"]
-        SK["SKILL.md<br/>审查工作流与结果解读"]
+        SK["skills/deadline-debt-auditor/SKILL.md<br/>审查工作流与结果解读"]
         DSH["dsh/index.js<br/>DSH / Claude Code 插件注册"]
         CLI["scripts/dda.py &amp; dda/cli.py<br/>scan / diff / explain"]
         SK -.->|"指导调用"| CLI
@@ -100,13 +100,13 @@ sequenceDiagram
 
 ```text
 deadline-debt-auditor/
-├── SKILL.md                         # Agent Skill 规范与审查工作流指令
+├── skills/deadline-debt-auditor/SKILL.md # Agent Skill 规范与审查工作流指令
 ├── requirements.txt                 # 经验证的 Python 解析依赖
 ├── package.json / plugin.json / cordis.patch.yml # 插件打包、元数据与 DSH 挂载配置
 ├── dsh/                             # DeepSeek Harness 适配器 (index.js)
 ├── .claude-plugin/                  # Claude Code 插件清单 (plugin.json / marketplace.json)
 ├── .github/workflows/               # GitHub Actions CI（pytest / Node / Java / POSIX 冒烟）
-├── references/                      # 规则说明 (rules.md)、公式口径 (formulas.md)、框架默认值 (defaults.md)、实测验证 (validation.md, audits/)
+├── references/                      # 规则说明 (rules.md)、公式口径 (formulas.md)、框架默认值 (defaults.md)、实测验证 (validation.md)
 ├── scripts/
 │   ├── dda.py                       # CLI 入口脚本
 │   └── dda/
@@ -131,11 +131,11 @@ deadline-debt-auditor/
 
 需要 Python 3.10+。完整依赖见 [requirements.txt](requirements.txt)，包含 PyYAML、Tree-sitter 及 JS/TS/Java 语法包；正常扫描无需 Node 或启动业务服务。解析核心固定为经验证的 0.26.1，不兼容的版本会在扫描前明确报错。
 
-以下是 PowerShell 示例，将项目、虚拟环境、缓存和临时文件保存在 D 盘。其他平台按实际目录调整。
+以下是 PowerShell 示例（按实际目录替换 `<tool-dir>` 等路径占位符）：
 
 ```powershell
-git clone https://github.com/Iwen-source/deadline-debt-auditor.git D:/Codex/deadline-debt-auditor
-Set-Location D:/Codex/deadline-debt-auditor
+git clone https://github.com/Iwen-source/deadline-debt-auditor.git <tool-dir>
+Set-Location <tool-dir>
 New-Item -ItemType Directory -Force .cache/tmp | Out-Null
 $env:TEMP = (Resolve-Path .cache/tmp).Path
 $env:TMP = $env:TEMP
@@ -180,13 +180,13 @@ python3 -m venv .venv
 在工具目录运行，替换目标项目路径：
 
 ```powershell
-.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-project --profile prod --out .dda/my-project
+.venv/Scripts/python.exe scripts/dda.py scan <project-dir> --profile prod --out .dda/my-project
 
 # 比较发现的各 Spring 环境
-.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-project --all-profiles --out .dda/environments
+.venv/Scripts/python.exe scripts/dda.py scan <project-dir> --all-profiles --out .dda/environments
 
 # 对某个入口讨论 3000ms 的目标预算
-.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-project --profile prod --entry gateway --slo 3000 --out .dda/budget
+.venv/Scripts/python.exe scripts/dda.py scan <project-dir> --profile prod --entry gateway --slo 3000 --out .dda/budget
 ```
 
 `--slo` 单位为毫秒，必须是正整数。证据不足的链路输出 `INSUFFICIENT_EVIDENCE`，不会生成精确预算或可直接复制的配置。证据完整时可以得到 `CANDIDATE` 或 `INFEASIBLE`，候选预算经过同模型回代，但仍需真实延迟、容量与取消行为验收。
@@ -194,7 +194,7 @@ python3 -m venv .venv
 远程配置中心导出的本地快照可以重复传入：
 
 ```powershell
-.venv/Scripts/python.exe scripts/dda.py scan D:/Codex/my-project --profile prod --extra-config D:/Codex/config-snapshots --out .dda/with-config
+.venv/Scripts/python.exe scripts/dda.py scan <project-dir> --profile prod --extra-config <config-snapshots-dir> --out .dda/with-config
 ```
 
 匹配服务名或显式映射的快照才会参与分析。工具不连接 Nacos / Config Server 验证线上生效配置。快照可能含凭据，请妥善保存。
@@ -240,8 +240,8 @@ frontend_targets:
 查看单条链或客户端：
 
 ```powershell
-.venv/Scripts/python.exe scripts/dda.py explain D:/Codex/my-project --profile prod --chain <chain_id>
-.venv/Scripts/python.exe scripts/dda.py explain D:/Codex/my-project --profile prod --edge ProductClient
+.venv/Scripts/python.exe scripts/dda.py explain <project-dir> --profile prod --chain <chain_id>
+.venv/Scripts/python.exe scripts/dda.py explain <project-dir> --profile prod --edge ProductClient
 ```
 
 扫描使用了 `--config`、`--extra-config`、`--frontend-mode` 或 `--entry` 时，explain 同样传入。
@@ -249,7 +249,7 @@ frontend_targets:
 ## 修改前后比较
 
 ```powershell
-.venv/Scripts/python.exe scripts/dda.py diff D:/Codex/my-project --base HEAD --profile prod --out .dda/change-review
+.venv/Scripts/python.exe scripts/dda.py diff <project-dir> --base HEAD --profile prod --out .dda/change-review
 ```
 
 `--base HEAD` 比较当前提交与未提交修改；修改已经提交时，选择修改前的 Git 引用。支持 `--all-profiles`，输出 `diff.md` / `diff.json`。
@@ -286,16 +286,16 @@ python "<Skill安装目录>/scripts/dda.py" --version  # 输出 dda 1.4.0
 python "<Skill安装目录>/scripts/dda.py" scan "<项目目录>" --profile prod --out "<报告目录>"
 ```
 
-这里的 `python` 应指向已准备好的虚拟环境。**宿主验证边界**：DSH 插件安装与 profile 配置树挂载已在本机 `dsh 0.3.0-rc.4`（隔离 `DSH_HOME`）完成实测（`dsh plugin add` + `--dump-config`），尚未在真实 LLM 对话中做端到端自动触发验证；Claude Code 宿主（`.claude-plugin/marketplace.json`）当前未经真实宿主安装实测，仅完成清单校验与 npm 打包搬移验证。注册技能成功只能证明宿主找到了说明文件，不能代替依赖检查或一次实际扫描。DSH 市场采用独立仓库审核收录，提交申请和正式上架是两个状态；GitHub 安装入口不依赖市场审核完成。
+这里的 `python` 应指向已准备好的虚拟环境。Skill 文件位于标准路径 `skills/deadline-debt-auditor/SKILL.md`（清单声明 `"skills": ["./skills/"]`）。**宿主验证边界**：DSH 插件安装与 profile 配置树挂载已在本机 `dsh 0.3.0-rc.4`（隔离 `DSH_HOME`）完成实测（`dsh plugin add` + `--dump-config`），尚未在真实 LLM 对话中做端到端自动触发验证；Claude Code 宿主（`.claude-plugin/plugin.json`、`marketplace.json`）已完成标准目录结构、清单校验与 npm 打包搬移验证，尚未在真实 Claude Code 客户端做安装实测。注册技能成功只能证明宿主找到了说明文件，不能代替依赖检查或一次实际扫描。DSH 市场采用独立仓库审核收录，提交申请和正式上架是两个状态；GitHub 安装入口不依赖市场审核完成。
 
 ### 其他宿主
 
-将整个目录放入宿主支持的 Skill 发现目录，保留 `SKILL.md`、`scripts/`、`references/` 和 `requirements.txt` 的相对位置，并让宿主使用已安装依赖的 Python。
+将整个目录放入宿主支持的 Skill 发现目录，保留 `skills/deadline-debt-auditor/SKILL.md`、`scripts/`、`references/` 和 `requirements.txt` 的相对位置，并让宿主使用已安装依赖的 Python。
 
-例如实际 `CODEX_HOME` 为 `D:/Codex/.codex` 时，可放在 `D:/Codex/.codex/skills/deadline-debt-auditor/`。各宿主的发现目录和刷新机制以其配置为准。
+例如按宿主的实际目录配置放到 `<CODEX_HOME>/skills/deadline-debt-auditor/`，各宿主的发现目录和刷新机制以其配置为准。
 
 ```text
-使用 $deadline-debt-auditor 审查 D:/Codex/my-project 的 prod 环境。
+使用 $deadline-debt-auditor 审查 <project-dir> 的 prod 环境。
 核查真实入口、请求覆盖、共享 Feign 和重试条件。
 区分自动检出与人工补查，给出源码证据和仍需补充的运行配置。
 ```
@@ -322,7 +322,7 @@ node tests/integration/axios_retry.mjs .dda/runtime
 ./tests/integration/spring/run.ps1
 ```
 
-GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 同时执行 Node 对照（`request_oracle.py` 与 `axios_retry.mjs`），另有 `posix-readme-smoke`（Ubuntu 原生 `bash` 逐字执行本 README 的 POSIX 命令并校验退出码）、Java 17 共享 Feign 集成（`shared-feign`）与 Resilience4j AOP 对照（`spring-aop`）任务。当前 CI 未包含 macOS runner、覆盖率门禁与独立 linter。人工项目验收记录及全量逐条对账清单见 [验证说明](references/validation.md) 与 [cloud-hospital-checklist.md](references/audits/cloud-hospital-checklist.md)。测试通过仅证明这些已验证行为，不代表任意项目、框架版本或生产负载均已覆盖。
+GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 同时执行 Node 对照（`request_oracle.py` 与 `axios_retry.mjs`），另有 `posix-readme-smoke`（Ubuntu 原生 `bash` 逐字执行本 README 的 POSIX 命令并校验退出码）、Java 17 共享 Feign 集成（`shared-feign`）与 Resilience4j AOP 对照（`spring-aop`）任务。当前 CI 未包含 macOS runner、覆盖率门禁与独立 linter。详细验证边界与脱敏实测说明见 [验证说明](references/validation.md)。测试通过仅证明这些已验证行为，不代表任意项目、框架版本或生产负载均已覆盖。
 
 ## 退出码与边界
 
@@ -351,10 +351,9 @@ GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 �
 
 目前不完整支持任意动态 JavaScript、复杂 Maven profiles / 外部父模型、反射及动态注入、跨类代理嵌套、WebClient / RestTemplate / JDK HttpClient 调用预算、完整串并行与取消传播。可识别的缺口会记录；这些边界内的运行行为仍需人工、追踪或实测补充。
 
-**真实项目实测与已知限制**（基于 `cloud-hospital-ct-workbench` @ `8497400` 100% 全量逐条对账，详见 [references/validation.md](references/validation.md) 与 [cloud-hospital-checklist.md](references/audits/cloud-hospital-checklist.md)）：
-- v1.4.0 复测共 222 条 finding：真问题 212 条（95.5%）、误报 10 条（**误报率 `4.5%`**，已压至 `< 20%` 推广门槛以下，较基线显著下降）；剩余 10 条误报集中在 `HomeMedicalRecord.vue:779-785` 的 `try/catch` 同参降级调用。
-- 前端请求 `UNKNOWN` 占比由基线 `94.7%`（448/473）降至 **`32.8%`（155/473）**（293 条由网关路由表匹配为 `INFERRED`）；剩余 155 条为动态 URL 表达式（107 条）与非网关直连路径（48 条），未凭空造边并在报告第 7 节提供 `.dda.yml` 配置模板。
-- 独立 `git grep` 反向查漏在已支持配置范围内未发现 P0 级漏报；未覆盖项为已报 `BLINDSPOT` 的 JDK `HttpClient`（2 服务）与 Sentinel（2 服务）及上述 155 条 `UNKNOWN` 前端请求。
+**已知限制与单一匿名项目回归观察**（详见 [references/validation.md](references/validation.md)）：
+- v1.4.0 在一套脱敏的多模块 Spring Cloud + axios 内部测试项目上复测，验证了 `try/catch` 辅助函数误报消除、`for...of` 候选遍历过滤与网关 `Path` 谓词 `INFERRED` 自动推断的效果；单项目回归结果仅反映该样本上的改进方向，不作为任意项目的通用准确率或误报率承诺。
+- 常见未覆盖与潜在误报来源包括：动态拼接 URL 表达式、非网关直连相对路径（报告第 7 节会输出 `.dda.yml` `frontend_targets` 模板）、`try/catch` 中同参降级调用、以及已标记 `BLINDSPOT` 的 JDK `HttpClient` / Sentinel 等客户端。
 
 - [模型与假设](references/formulas.md)
 - [规则及配置示例](references/rules.md)

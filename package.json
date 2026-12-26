@@ -11,7 +11,7 @@
   },
   "files": [
     "dsh/",
-    "SKILL.md",
+    "skills/",
     "scripts/",
     "references/",
     "requirements.txt",
