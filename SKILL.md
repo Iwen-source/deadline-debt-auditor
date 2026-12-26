@@ -44,7 +44,7 @@ description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运�
    python <skill_dir>/scripts/dda.py diff <repo> --base <修改前的Git引用> --all-profiles --out <report_dir>
    ```
 
-   读取 `diff.md` / `diff.json` 的逐环境结果；`--base HEAD` 适用于尚未提交的修改。Diff 的 SLO 门禁阻断新增或恶化的确定超限；`analysis_regressions` 和 `possible_slo_breaches` 表示需要补证据，不能把解析退化当成已证实故障。既有未恶化超限仍需说明。仓库外快照是共享覆盖，不能声称完成历史快照比较。
+   读取 `diff.md` / `diff.json` 的逐环境结果；`--base HEAD` 适用于尚未提交的修改。Diff 的 SLO 门禁阻断新增或恶化的确定超限；`analysis_regressions` 和 `possible_slo_breaches` 表示需要补证据，不能把解析退化当成已证实故障。既有未恶化超限仍需说明。仓库外快照是共享覆盖，不能声称完成历史快照比较。基线与工作区统一放行仓内符号链接、跳过指向仓外的链接，并在报告中记录跳过项（`SKIPPED_SYMLINK`）且标为分析不完整。
 
 scan / explain 读取业务源码和配置；scan 写报告到 `--out`，diff 还会在目标 `.dda` 内创建并清理独立基线临时目录。
 

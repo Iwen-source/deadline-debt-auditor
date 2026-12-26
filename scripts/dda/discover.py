@@ -57,23 +57,71 @@ def _excluded(rel: str, excludes: list[str]) -> bool:
     return any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(rel + "/", g) for g in excludes)
 
 
-def walk(root: Path, excludes: list[str]) -> tuple[list[Module], list[FrontendApp]]:
+def is_within_root(path: Path, root: Path) -> bool:
+    """判断路径解析后是否仍位于仓库根目录内（用于限制符号链接不逃逸出仓库）。"""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
+def walk(
+    root: Path,
+    excludes: list[str],
+    skipped_links: list[str] | None = None,
+) -> tuple[list[Module], list[FrontendApp]]:
     modules: list[Module] = []
     fronts: list[FrontendApp] = []
+    resolved_root = root.resolve()
+
+    def record_skip(p: Path) -> None:
+        if skipped_links is None:
+            return
+        try:
+            rel_p = p.relative_to(root).as_posix()
+        except ValueError:
+            rel_p = p.as_posix()
+        if rel_p not in skipped_links:
+            skipped_links.append(rel_p)
+
+    def within(p: Path) -> bool:
+        if is_within_root(p, resolved_root):
+            return True
+        record_skip(p)
+        return False
+
     for dirpath, dirnames, filenames in os.walk(root):
         d = Path(dirpath)
         rel = d.relative_to(root).as_posix()
         rel = "" if rel == "." else rel
-        dirnames[:] = sorted(x for x in dirnames if x not in SKIP_DIRS and not x.startswith(".")
-                             and not _excluded(f"{rel}/{x}".lstrip("/"), excludes))
+        kept_dirs: list[str] = []
+        for x in sorted(dirnames):
+            if x in SKIP_DIRS or x.startswith(".") or _excluded(f"{rel}/{x}".lstrip("/"), excludes):
+                continue
+            sub = d / x
+            if sub.is_symlink() and not is_within_root(sub, resolved_root):
+                record_skip(sub)
+                continue
+            kept_dirs.append(x)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            fp = d / fname
+            rel_f = f"{rel}/{fname}".lstrip("/")
+            if fp.is_symlink() and not _excluded(rel_f, excludes) and not is_within_root(fp, resolved_root):
+                record_skip(fp)
+
         res = d / "src" / "main" / "resources"
         java = d / "src" / "main" / "java"
-        if res.is_dir() or java.is_dir() or "pom.xml" in filenames:
-            pom = d / "pom.xml"
-            pom_text = pom.read_text(encoding="utf-8", errors="replace") if pom.exists() else ""
-            jfiles = sorted(java.rglob("*.java")) if java.is_dir() else []
+        res_ok = (res.is_dir() or res.is_symlink()) and within(res) and res.is_dir()
+        java_ok = (java.is_dir() or java.is_symlink()) and within(java) and java.is_dir()
+        pom = d / "pom.xml"
+        has_pom = "pom.xml" in filenames and within(pom) and pom.exists()
+        if res_ok or java_ok or has_pom:
+            pom_text = pom.read_text(encoding="utf-8", errors="replace") if has_pom else ""
+            jfiles = [p for p in sorted(java.rglob("*.java")) if within(p)] if java_ok else []
             modules.append(Module(d, rel, pom_text, res, jfiles))
-        if "package.json" in filenames:
+        if "package.json" in filenames and within(d / "package.json"):
             try:
                 pkg = json.loads((d / "package.json").read_text(encoding="utf-8", errors="replace"))
             except (json.JSONDecodeError, OSError):
@@ -82,10 +130,11 @@ def walk(root: Path, excludes: list[str]) -> tuple[list[Module], list[FrontendAp
             if "vue" in deps or "axios" in deps:
                 src = d / "src"
                 files = []
-                if src.is_dir():
+                src_ok = (src.is_dir() or src.is_symlink()) and within(src) and src.is_dir()
+                if src_ok:
                     for ext in ("*.js", "*.ts", "*.vue", "*.jsx", "*.tsx", "*.mjs"):
-                        files.extend(p for p in src.rglob(ext) if "node_modules" not in p.parts)
-                envs = sorted(p for p in d.iterdir() if p.is_file() and p.name.startswith(".env"))
+                        files.extend(p for p in src.rglob(ext) if "node_modules" not in p.parts and within(p))
+                envs = sorted(p for p in d.iterdir() if p.name.startswith(".env") and within(p) and p.is_file())
                 fronts.append(FrontendApp(d, rel, pkg.get("name") or d.name, deps, sorted(files), envs))
     return modules, fronts
 

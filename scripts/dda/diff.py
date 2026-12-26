@@ -1,13 +1,16 @@
 """Git 基线与工作区的环境、链路指标和风险对比；临时文件保留在目标仓库 .dda 内。"""
 from __future__ import annotations
 
+import io
+import posixpath
+import re
 import subprocess
 import tarfile
-import io
 import tempfile
 from pathlib import Path
 
-from .model import SEVERITY_ORDER, Finding
+from .discover import is_within_root
+from .model import SEVERITY_ORDER, Evidence, Finding, Unresolved
 from .analysis import chain_analysis_gaps
 from .pipeline import ScanResult, run_scan, discover_all_profiles
 from .report import scan_status
@@ -15,6 +18,94 @@ from .report import scan_status
 
 class DiffError(RuntimeError):
     pass
+
+
+_LINK_FILTER_ERRORS = tuple(
+    getattr(tarfile, name)
+    for name in ("AbsoluteLinkError", "LinkOutsideDestinationError", "LinkFallbackError")
+    if hasattr(tarfile, name)
+)
+
+
+def _extract_baseline(tar_bytes: bytes, base_dir: Path) -> list[str]:
+    """安全展开 Git 基线归档：放行仓内符号链接，跳过指向仓外的链接，危险路径或特殊条目报错。"""
+    skipped_links: list[str] = []
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as archive:
+        if hasattr(tarfile, "data_filter"):
+            def safe_member(member: tarfile.TarInfo, dest: str):
+                try:
+                    return tarfile.data_filter(member, dest)
+                except tarfile.FilterError as exc:
+                    if (member.issym() or member.islnk()) and (
+                        not _LINK_FILTER_ERRORS or isinstance(exc, _LINK_FILTER_ERRORS)
+                    ):
+                        skipped_links.append(member.name)
+                        return None
+                    raise
+
+            try:
+                archive.extractall(path=base_dir, filter=safe_member)
+            except tarfile.FilterError as exc:
+                raise DiffError(f"Git 基线包含无法安全展开的路径或条目: {exc}") from exc
+            return sorted(set(skipped_links))
+
+        # 兼容未包含 tarfile.data_filter 的旧补丁版 Python（3.10.0–3.10.11 / 3.11.0–3.11.3）
+        safe_members: list[tarfile.TarInfo] = []
+        link_paths: set[str] = set()
+        for member in archive.getmembers():
+            name = member.name.replace("\\", "/")
+            if name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+                raise DiffError(f"Git 基线包含无法安全展开的路径: {member.name}")
+            norm_name = posixpath.normpath(name)
+            if norm_name == "." and member.isdir():
+                safe_members.append(member)
+                continue
+            if norm_name in ("..", ".") or norm_name.startswith("../"):
+                raise DiffError(f"Git 基线包含无法安全展开的路径: {member.name}")
+            if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+                raise DiffError(f"Git 基线包含无法安全展开的特殊条目: {member.name}")
+            if member.issym() or member.islnk():
+                linkname = member.linkname.replace("\\", "/")
+                if linkname.startswith("/") or re.match(r"^[A-Za-z]:", linkname):
+                    skipped_links.append(member.name)
+                    continue
+                if member.issym():
+                    parent = posixpath.dirname(norm_name)
+                    joined = posixpath.normpath(posixpath.join(parent, linkname)) if parent else posixpath.normpath(linkname)
+                else:
+                    joined = posixpath.normpath(linkname)
+                if joined == ".." or joined.startswith("../") or joined.startswith("/"):
+                    skipped_links.append(member.name)
+                    continue
+                link_paths.add(norm_name)
+            safe_members.append(member)
+        for member in safe_members:
+            norm_name = posixpath.normpath(member.name.replace("\\", "/"))
+            parts = norm_name.split("/")
+            for i in range(1, len(parts)):
+                if "/".join(parts[:i]) in link_paths:
+                    raise DiffError(f"Git 基线包含经由符号链接目录展开的路径: {member.name}")
+        archive.extractall(path=base_dir, members=safe_members)
+        for rel_link in sorted(link_paths):
+            extracted = base_dir / rel_link
+            if extracted.is_symlink() and not is_within_root(extracted, base_dir):
+                extracted.unlink(missing_ok=True)
+                skipped_links.append(rel_link)
+    return sorted(set(skipped_links))
+
+
+def _record_skipped_links(res: ScanResult, skipped: list[str], side_label: str) -> None:
+    if not skipped:
+        return
+    res.ctx.skipped_links = sorted(set(res.ctx.skipped_links) | set(skipped))
+    existing = {(u.kind, u.message, u.impact) for u in res.ctx.unresolved}
+    for rel_link in skipped:
+        ev = res.ctx.ev(Evidence(rel_link, 0, "symlink", rel_link))
+        msg = f"{side_label}跳过指向仓库外部的符号链接: {rel_link}"
+        impact = "外部链接目标未纳入静态分析，可能导致配置或源码遗漏"
+        if ("SKIPPED_SYMLINK", msg, impact) not in existing:
+            res.ctx.unresolved.append(Unresolved("SKIPPED_SYMLINK", msg, [ev], impact))
+            existing.add(("SKIPPED_SYMLINK", msg, impact))
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -54,12 +145,7 @@ def run_diff(
     # 每次使用独立目录，避免覆盖既有文件或并发比较的基线。
     with tempfile.TemporaryDirectory(prefix="base-", dir=dda_dir) as temporary:
         base_dir = Path(temporary).resolve()
-        with tarfile.open(fileobj=io.BytesIO(_git(root, "archive", "--format=tar", sha)), mode="r:") as archive:
-            for member in archive.getmembers():
-                target = (base_dir / member.name).resolve()
-                if not target.is_relative_to(base_dir) or member.issym() or member.islnk():
-                    raise DiffError("Git 基线包含无法安全展开的路径或符号链接")
-            archive.extractall(path=base_dir)
+        base_skipped_links = _extract_baseline(_git(root, "archive", "--format=tar", sha), base_dir)
 
         def baseline_path(path: Path) -> Path:
             resolved = path.resolve()
@@ -86,8 +172,12 @@ def run_diff(
             common = dict(profile=selected, frontend_mode=frontend_mode, entries=entries,
                           slo_ms=slo_ms, fail_on=fail_on, deterministic=deterministic)
             base_res = run_scan(base_dir, extra_configs=baseline_extra, config_path=baseline_config, **common)
+            _record_skipped_links(base_res, base_skipped_links, "基线")
             head_res = run_scan(root, extra_configs=extra_configs, config_path=config_path, **common)
-            data, md, code = _compare_results(base_ref, sha, changed_files, base_res, head_res, slo_ms, fail_on)
+            data, md, code = _compare_results(
+                base_ref, sha, changed_files, base_res, head_res, slo_ms, fail_on,
+                base_skipped_links=base_skipped_links,
+            )
             data["profile"] = head_res.profile
             data["shared_external_override"] = shared_override
             if shared_override:
@@ -97,7 +187,10 @@ def run_diff(
         if not all_profiles:
             return data, md, code
         worst = max(item["exit_code"] for item in reports.values())
+        all_base_skipped = sorted({p for item in reports.values() for p in item.get("skipped_links", {}).get("base", [])})
+        all_head_skipped = sorted({p for item in reports.values() for p in item.get("skipped_links", {}).get("head", [])})
         data = {"base_ref": base_ref, "base_sha": sha, "profiles": reports,
+                "skipped_links": {"base": all_base_skipped, "head": all_head_skipped},
                 "exit_code": worst, "changed_files": changed_files}
         md = f"# 多环境超时链 Diff 报告\n\n退出码：`{worst}`\n\n" + "\n\n".join(markdown)
         return data, md, worst
@@ -118,7 +211,12 @@ def _compare_results(
     head: ScanResult,
     slo_ms: int | None,
     fail_on: str,
+    base_skipped_links: list[str] | None = None,
 ) -> tuple[dict, str, int]:
+    if base_skipped_links:
+        _record_skipped_links(base, base_skipped_links, "基线")
+    base_skipped = sorted(set(base_skipped_links or []) | set(base.ctx.skipped_links))
+    head_skipped = sorted(set(head.ctx.skipped_links))
     base_f = {_fkey(f): f for f in base.findings if not f.suppressed}
     head_f = {_fkey(f): f for f in head.findings if not f.suppressed}
 
@@ -197,7 +295,7 @@ def _compare_results(
     elif any(SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER["MED"] for f in gated):
         exit_code = 1
 
-    if base_status != "complete" or head_status != "complete":
+    if base_status != "complete" or head_status != "complete" or base_skipped or head_skipped:
         exit_code = max(1, exit_code)
     if possible_slo_breaches or analysis_regressions:
         exit_code = max(1, exit_code)
@@ -224,6 +322,7 @@ def _compare_results(
         "head_scan_status": head_status,
         "base_unresolved": [u.to_json() for u in base.ctx.unresolved],
         "head_unresolved": [u.to_json() for u in head.ctx.unresolved],
+        "skipped_links": {"base": base_skipped, "head": head_skipped},
         "base_ref": base_ref,
         "base_sha": sha,
         "relevant_changes": has_relevant_changes,
@@ -247,6 +346,16 @@ def _compare_results(
         f"- **退出码**: `{exit_code}` | 新增问题: `{len(new_f)}` | 恶化问题: `{len(worsened_f)}` | 已修复问题: `{len(resolved_f)}` | 指标变化链: `{len(deltas)}`",
         "",
     ]
+    if base_skipped or head_skipped:
+        lines.append(
+            f"- **跳过指向仓库外部的符号链接（分析不完整）**：基线 `{len(base_skipped)}` 项 | 当前工作区 `{len(head_skipped)}` 项；"
+            "若跳过的是配置文件链接，可能导致基线与当前版本结论不一致，需人工核对。"
+        )
+        if base_skipped:
+            lines.append(f"  - 基线跳过：{', '.join(f'`{p}`' for p in base_skipped)}")
+        if head_skipped:
+            lines.append(f"  - 当前工作区跳过：{', '.join(f'`{p}`' for p in head_skipped)}")
+        lines.append("")
     if analysis_regressions or possible_slo_breaches:
         lines.append(f"- 分析能力退化：`{len(analysis_regressions)}` 条链；待核实的 SLO 超限：`{len(possible_slo_breaches)}` 条链。")
         lines.append("")

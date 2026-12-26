@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .discover import is_within_root
 from .loaders import LoadError, RawFact, load_properties, load_yaml
 from .model import Evidence, SourceKind, Unresolved
 
@@ -226,14 +227,32 @@ class LoadedFile:
 
 
 def read_config_file(path: Path, root: Path, force_fallback: bool = False, evidence_path: str | None = None) -> tuple[LoadedFile | None, Unresolved | None]:
-    path, root = path.resolve(), root.resolve()
-    rel = evidence_path or path.relative_to(root).as_posix()
+    resolved_root = root.resolve()
+    resolved_path = path.resolve()
+    if evidence_path is None:
+        if not resolved_path.is_relative_to(resolved_root):
+            try:
+                rel_raw = path.relative_to(root).as_posix()
+            except ValueError:
+                rel_raw = path.as_posix()
+            return None, Unresolved(
+                "SKIPPED_SYMLINK",
+                f"跳过指向仓库外部的符号链接: {rel_raw}",
+                [Evidence(rel_raw, 0, "symlink", rel_raw)],
+                "外部链接目标未纳入静态分析，可能导致配置或源码遗漏",
+            )
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            rel = resolved_path.relative_to(resolved_root).as_posix()
+    else:
+        rel = evidence_path
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = resolved_path.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         return None, Unresolved("PARSE_ERROR", f"无法读取 {rel}: {e}", [Evidence(rel, 0, "", "")])
     try:
-        if path.suffix == ".properties":
+        if resolved_path.suffix == ".properties":
             return LoadedFile(rel, load_properties(text, rel)), None
         facts, degraded = load_yaml(text, rel, force_fallback)
         return LoadedFile(rel, facts, degraded), None
@@ -241,10 +260,12 @@ def read_config_file(path: Path, root: Path, force_fallback: bool = False, evide
         return None, Unresolved("PARSE_ERROR", f"{rel}: {e}", [Evidence(rel, 0, "", "")], "该文件配置未计入")
 
 
-def config_files(resource_dir: Path) -> dict[str, list[Path]]:
+def config_files(resource_dir: Path, root: Path | None = None) -> dict[str, list[Path]]:
     """按 base / profile 分组：{'bootstrap': [...], 'application': [...], 'application-prod': [...]}。"""
     groups: dict[str, list[Path]] = {}
     if not resource_dir.is_dir():
+        return groups
+    if root is not None and not is_within_root(resource_dir, root):
         return groups
     for p in sorted(resource_dir.iterdir()):
         if p.is_file() and p.suffix in EXTS and p.stem.split("-")[0] in CONFIG_BASENAMES:
@@ -261,7 +282,7 @@ def build_property_set(owner: str, resource_dir: Path, root: Path, profile: str 
     """返回 (PropertySet, active_profiles, loaded_files, unresolved, degraded)。"""
     unresolved: list[Unresolved] = []
     degraded = False
-    groups = config_files(resource_dir)
+    groups = config_files(resource_dir, root)
 
     loaded: dict[str, LoadedFile] = {}
 
@@ -330,7 +351,7 @@ def build_property_set(owner: str, resource_dir: Path, root: Path, profile: str 
 
 def list_profiles(resource_dir: Path, root: Path) -> list[str]:
     profs: set[str] = set()
-    for stem, paths in config_files(resource_dir).items():
+    for stem, paths in config_files(resource_dir, root).items():
         if "-" in stem:
             profs.add(stem.split("-", 1)[1])
         for p in paths:

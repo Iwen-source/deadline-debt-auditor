@@ -8,7 +8,7 @@ from pathlib import Path
 from .calculator import compute_chain
 from .chains import build_chains, select_entries
 from .config import load_config
-from .discover import Module, has_dep, walk
+from .discover import Module, has_dep, is_within_root, walk
 from .extractors import run_all_extractors
 from .graph import ScanContext, Service
 from .interval import Interval
@@ -119,20 +119,37 @@ def run_scan(
     root = repo.resolve()
     if slo_ms is not None and slo_ms <= 0:
         raise ValueError("--slo 必须为正整数毫秒")
-    cfg_file = config_path.resolve() if config_path else (root / ".dda.yml")
-    cfg, cfg_warns = load_config(cfg_file if cfg_file.exists() else None)
+    skipped_links: list[str] = []
+    if config_path is not None:
+        cfg_file: Path | None = config_path.resolve()
+    else:
+        default_cfg = root / ".dda.yml"
+        if default_cfg.is_symlink() and not is_within_root(default_cfg, root):
+            skipped_links.append(".dda.yml")
+            cfg_file = None
+        else:
+            cfg_file = default_cfg
+    cfg, cfg_warns = load_config(cfg_file if (cfg_file and cfg_file.exists()) else None)
     cfg['_parser_version'] = parser_version
     if frontend_mode:
         cfg["frontend_mode"] = frontend_mode
     eff_profile = profile or cfg.get("profile")
 
-    modules, fronts = walk(root, cfg.get("exclude") or [])
+    modules, fronts = walk(root, cfg.get("exclude") or [], skipped_links=skipped_links)
     from .maven import MavenIndex
     from .java_index import JavaIndex
     maven = MavenIndex(modules)
     versions = maven.summary()
     ctx = ScanContext(root=root, cfg=cfg, versions=versions, fronts=fronts, modules=modules,
-                      module_versions={m.rel: maven.versions(m.rel) for m in modules})
+                      module_versions={m.rel: maven.versions(m.rel) for m in modules},
+                      skipped_links=sorted(set(skipped_links)))
+    for rel_link in ctx.skipped_links:
+        ctx.unresolved.append(Unresolved(
+            "SKIPPED_SYMLINK",
+            f"跳过指向仓库外部的符号链接: {rel_link}",
+            [Evidence(rel_link, 0, "symlink", rel_link)],
+            "外部链接目标未纳入静态分析，可能导致配置或源码遗漏",
+        ))
     ctx.java_index = JavaIndex(root, modules, maven)
     for w in cfg_warns:
         ctx.infos.append(("CONFIG_WARN", w, []))
@@ -321,8 +338,12 @@ def run_scan(
 
 def discover_all_profiles(repo: Path, config_path: Path | None = None, extra_configs: list[Path] | None = None) -> list[str]:
     root = repo.resolve()
-    cfg_file = config_path or (root / ".dda.yml")
-    cfg, _ = load_config(cfg_file if cfg_file.exists() else None)
+    if config_path is not None:
+        cfg_file: Path | None = config_path
+    else:
+        default_cfg = root / ".dda.yml"
+        cfg_file = None if (default_cfg.is_symlink() and not is_within_root(default_cfg, root)) else default_cfg
+    cfg, _ = load_config(cfg_file if (cfg_file and cfg_file.exists()) else None)
     modules, _ = walk(root, cfg.get("exclude") or [])
     profs: set[str] = {"default"}
     for m in modules:

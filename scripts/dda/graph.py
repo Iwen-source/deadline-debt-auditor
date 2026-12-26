@@ -83,6 +83,7 @@ class ScanContext:
     modules: list[Module] = field(default_factory=list)
     module_versions: dict[str, VersionInfo] = field(default_factory=dict)
     java_index: object | None = None
+    skipped_links: list[str] = field(default_factory=list)
 
     def ev(self, e: Evidence) -> Evidence:
         if e.id not in self.evidence:
