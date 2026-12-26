@@ -14,7 +14,7 @@ from .graph import ScanContext, Service
 from .interval import Interval
 from .model import Chain, ChainMetrics, Evidence, Finding, Node, SourceKind, Unresolved, stable_id
 from .props import EXTS, build_property_set, extract_profile_names, list_profiles, read_config_file
-from .report import build_json_report, compute_exit_code, render_json, render_markdown, scan_status
+from .report import build_json_report, compute_exit_code, render_markdown, scan_status
 from .rules import evaluate_rules
 from .solver import ChainSolveResult, solve_for_chains
 from .units import UnitError, parse_int
@@ -279,6 +279,8 @@ def run_scan(
             profiles=act,
             config_files=ufiles,
             version=ctx.module_versions.get(mod.rel),
+            _java=list(ctx.java_index.files.get(mod.rel, [])) if ctx.java_index is not None else None,
+            java_read_errors=list(ctx.java_index.read_errors.get(mod.rel, [])) if ctx.java_index is not None else [],
         )
         staged_services.append(svc)
 

@@ -7,7 +7,7 @@
 | `RETRY_AMPLIFICATION` | MED（`≥ 2×阈值` 时 HIGH） | 整条链总尝试放大倍数 `> 4x`（可在 `.dda.yml` 调整 `thresholds.amplification`） | 候选路径未必在一次请求中发生；共享 deadline、错误条件和取消可能减少实际次数 | 通常优先保留一层有限重试，结合错误条件、幂等和容量选择次数 |
 | `MULTI_LAYER_RETRY` | MED | 同一路径跨层重试（如前端 + Feign）或同一调用边叠加多种重试（如 R4j + LoadBalancer + Feign Retryer） | 前端仅针对断网离线做极少量重试（可在 `.dda.yml` 带 `reason` 抑制） | 关闭前端、网关、LoadBalancer 的重叠重试，只保留离故障点最近的一层 |
 | `NON_IDEMPOTENT_RETRY` | HIGH | `POST` / `PATCH` 写操作路径上存在生效重试（`N > 1`），服务端去重未被工具确认；客户端标记不自动消除告警 | 业务在 Service 层用订单号唯一索引做了幂等，但未体现在 Feign Header/注解上（核实业务保证后使用带理由的 `suppress`；`idempotency_markers` 只影响候选证据） | 关闭写接口重试；必须重试时先加上 `Idempotency-Key` 请求头与服务端去重 |
-| `NO_BACKOFF_JITTER` | 无退避 MED / 无抖动 LOW | 开启重试但退避为 `0ms`（立即重试），或未开启随机抖动（jitter） | 已有客户端限速、有限总预算或特定错误策略需要另行核对 | 评估并配置指数退避（起步 100–500ms、乘数 2）并开启随机抖动 |
+| `NO_BACKOFF_JITTER` | 无退避 MED / 无抖动 LOW / 无退避配置项机制 INFO | 开启重试但退避为 `0ms`（立即重试），或未开启随机抖动（jitter）；LoadBalancer/Ribbon 等本身无退避配置项的机制降为 `INFO` | 已有客户端限速、有限总预算或特定错误策略需要另行核对 | 评估并配置指数退避（起步 100–500ms、乘数 2）并开启随机抖动；LoadBalancer/Ribbon 如需退避请改由 Resilience4j 控制 |
 | `INEFFECTIVE_TIMELIMITER` | HIGH | `@TimeLimiter` 标注在返回普通同步对象或 `void` 的方法上 | 轻量类型识别不替代实际 AOP 验证；自定义切面需要核查 | 改为返回 `CompletableFuture<T>`，或删除 `@TimeLimiter` 改用 Feign `read-timeout` |
 | `HIDDEN_DEFAULT_TIMELIMITER` | MED | `spring.cloud.openfeign.circuitbreaker.enabled=true` 且未配 `timelimiter`，检测隐藏 TimeLimiter；未核实默认 1s 时保留 UNKNOWN，不能断言精确截断 | 团队有意依赖全局 1s 熔断超时，只是忘记删掉 5s 的 `read-timeout` | 显式配置 `resilience4j.timelimiter.configs.default.timeout-duration` 与 Feign 超时对齐 |
 | `UNIT_SUSPICIOUS` | MED | 秒级属性填了 `≥ 300`（如 `default-statement-timeout: 3000`），或毫秒/无单位 Duration 填了 `1–10` | 极长离线报表 SQL 真需要 600 秒 | MyBatis `default-statement-timeout` 填秒（如 `3`）；Spring `Duration` 一律带单位（如 `3s`、`500ms`） |

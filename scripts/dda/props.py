@@ -1,7 +1,6 @@
 """配置解析层：relaxed binding 归一化、占位符、profile 合并 → PropertySet。"""
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -324,7 +323,7 @@ def config_files(resource_dir: Path, root: Path | None = None) -> dict[str, list
     cfg_sub = resource_dir / "config"
     if cfg_sub.is_dir() and (root is None or is_within_root(cfg_sub, root)):
         search_dirs.append((1, cfg_sub))
-    for rank, cur_dir in search_dirs:
+    for _rank, cur_dir in search_dirs:
         cur_groups: dict[str, list[Path]] = {}
         for p in sorted(cur_dir.iterdir()):
             if p.is_file() and p.suffix in EXTS and p.stem.split("-")[0] in CONFIG_BASENAMES:

@@ -19,11 +19,12 @@ def put(root, path, source):
 
 
 def main():
+    default_root = Path(os.environ.get('DDA_ORACLE_TMPDIR') or tempfile.gettempdir()) / 'deadline-debt-auditor'
     parser = argparse.ArgumentParser()
     parser.add_argument('axios_dir', type=Path, help='真实 axios 包目录')
-    parser.add_argument('--out', type=Path, default=ROOT / '.dda/request-oracle.json')
+    parser.add_argument('--out', type=Path, default=default_root / 'request-oracle.json')
     args = parser.parse_args()
-    parent = ROOT / '.dda/oracle-projects'
+    parent = default_root / 'oracle-projects'
     parent.mkdir(parents=True, exist_ok=True)
     results = []
     for folder, alias, default_ms, override_ms in [

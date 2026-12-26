@@ -44,7 +44,7 @@ def load_yaml(text: str, rel: str, force_fallback: bool = False) -> tuple[list[R
         try:
             docs = list(yaml.compose_all(text, Loader=yaml.SafeLoader))
         except yaml.YAMLError as e:  # type: ignore
-            raise LoadError(f"YAML 语法错误: {str(e).splitlines()[0]}")
+            raise LoadError(f"YAML 语法错误: {str(e).splitlines()[0]}") from e
         out: list[RawFact] = []
         for i, node in enumerate(docs):
             if node is None:

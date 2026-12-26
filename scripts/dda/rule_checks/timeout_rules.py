@@ -221,44 +221,51 @@ def check_hidden_default_timelimiter(ctx: ScanContext, chains: list[Chain], metr
 @register_rule("UNIT_SUSPICIOUS", "MED")
 def check_unit_suspicious(ctx: ScanContext, chains: list[Chain], metrics_map: dict[str, ChainMetrics]) -> list[Finding]:
     out: list[Finding] = []
-    seen: set[str] = set()
-    for kind, val, ev in ctx.unit_checks:
-        if ev.id in seen:
+    seen: set[tuple[str, str | None]] = set()
+    for item in ctx.unit_checks:
+        if len(item) == 4:
+            kind, val, ev, owner_id = item
+        else:
+            kind, val, ev = item
+            owner_id = None
+        seen_key = (ev.id, owner_id)
+        if seen_key in seen:
             continue
+        eids = [owner_id] if owner_id else []
         if kind == "int_seconds" and val >= 300:
-            seen.add(ev.id)
+            seen.add(seen_key)
             out.append(
                 Finding(
                     rule="UNIT_SUSPICIOUS",
                     severity="MED",
                     certainty="DEFINITE",
-                    edge_ids=[],
+                    edge_ids=eids,
                     message=f"{ev.key}={int(val)}：该属性单位是【秒】（当前等于 {int(val)} 秒），疑似误按毫秒填写",
                     evidence=[ev],
                     suggestion="核对单位；MyBatis default-statement-timeout / @Transactional(timeout) 单位均为秒（如 3 秒应填 3）。",
                 )
             )
         elif kind == "duration_bare" and 0 < val <= 10:
-            seen.add(ev.id)
+            seen.add(seen_key)
             out.append(
                 Finding(
                     rule="UNIT_SUSPICIOUS",
                     severity="MED",
                     certainty="DEFINITE",
-                    edge_ids=[],
+                    edge_ids=eids,
                     message=f"{ev.key} 填写了裸数字 {int(val)}（Spring Duration 裸数字默认按毫秒 = {int(val)}ms），疑似想写 {int(val)}s",
                     evidence=[ev],
                     suggestion="为 Spring Duration 属性显式加上单位后缀（如 3s 或 500ms）。",
                 )
             )
         elif kind == "int_ms" and 0 < val <= 10:
-            seen.add(ev.id)
+            seen.add(seen_key)
             out.append(
                 Finding(
                     rule="UNIT_SUSPICIOUS",
                     severity="MED",
                     certainty="DEFINITE",
-                    edge_ids=[],
+                    edge_ids=eids,
                     message=f"{ev.key}={int(val)}：该属性单位是【毫秒】（仅 {int(val)}ms），疑似误按秒填写",
                     evidence=[ev],
                     suggestion="将值改为毫秒数（如 3 秒填 3000）。",

@@ -42,8 +42,8 @@ python -m venv <venv_dir>
 3. 查看目标候选链或客户端证据，保持扫描上下文一致：
 
    ```bash
-   python <skill_dir>/scripts/dda.py explain <repo> --profile prod --chain <chain_id>
-   python <skill_dir>/scripts/dda.py explain <repo> --profile prod --edge <ClientName>
+   <venv_python> <skill_dir>/scripts/dda.py explain <repo> --profile prod --chain <chain_id>
+   <venv_python> <skill_dir>/scripts/dda.py explain <repo> --profile prod --edge <ClientName>
    ```
 
    扫描使用了 `--frontend-mode`、`--entry`、`--extra-config` 或 `--config` 时，explain 同样传入。

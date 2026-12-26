@@ -19,9 +19,9 @@ def extract_frontend_axios(ctx: ScanContext) -> None:
     """AST 事实进入现有预算模型；缺依赖时保留明确诊断。"""
     try:
         from ..js_analysis import FrontendAnalyzer
-        import tree_sitter
-        import tree_sitter_javascript
-        import tree_sitter_typescript
+        import tree_sitter  # noqa: F401
+        import tree_sitter_javascript  # noqa: F401
+        import tree_sitter_typescript  # noqa: F401
     except ImportError:
         if ctx.fronts:
             ctx.unresolved.append(

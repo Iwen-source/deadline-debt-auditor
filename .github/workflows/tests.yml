@@ -31,7 +31,7 @@ jobs:
         run: |
           python scripts/check_env.py --json
           python -m compileall -q scripts tests
-          ruff check --select E9,F63,F7,F82 scripts tests
+          ruff check --select E9,F,B scripts tests
       - name: 运行单元、规则和端到端回归（含覆盖率门禁）
         run: python -m pytest -p pytest_cov -q -W error::DeprecationWarning --cov=dda --cov-report=term-missing --cov-fail-under=75
       - uses: actions/setup-node@v7
@@ -59,8 +59,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: 真实多模块 Feign 装配与调用方配置归属
-        shell: pwsh
-        run: ./tests/integration/shared-feign/run.ps1
+        shell: bash
+        run: bash ./tests/integration/shared-feign/run.sh
 
   spring-aop:
     runs-on: ubuntu-latest
@@ -71,8 +71,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Resilience4j AOP 作用域对照
-        shell: pwsh
-        run: ./tests/integration/spring/run.ps1
+        shell: bash
+        run: bash ./tests/integration/spring/run.sh
 
   posix-readme-smoke:
     runs-on: ubuntu-latest

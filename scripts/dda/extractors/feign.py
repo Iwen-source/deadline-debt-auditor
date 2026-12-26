@@ -47,8 +47,8 @@ def extract_feign(ctx: ScanContext) -> None:
             ev = ctx.ev(Evidence(jf.rel, fa.line, f"@FeignClient({t.name})", fa.raw))
             name_expr = fa.args.get("name") or fa.args.get("value")
             visible = ctx.java_index.visible_types(svc.module)
-            def argument(expression):
-                return _arg_str(svc, expression, ctx.java_index, jf, t, visible)
+            def argument(expression, _svc=svc, _jf=jf, _t=t, _visible=visible):
+                return _arg_str(_svc, expression, ctx.java_index, _jf, _t, _visible)
             raw_name = argument(name_expr)
             ctx_id = argument(fa.args.get("contextId")) or raw_name or t.name
             url_expr = fa.args.get("url")
@@ -108,19 +108,20 @@ def extract_feign(ctx: ScanContext) -> None:
                 binding = "UNKNOWN"
                 gaps = [*gaps, "Feign default-to-properties=false 的Bean优先级尚未建模"]
 
+            edge_id = f"{svc.node_id}->{callee}:{jf.qualified_name(t)}"
             if conn_res is not None:
-                conn_tv = resolve_time(ctx, conn_res, "int_ms")
+                conn_tv = resolve_time(ctx, conn_res, "int_ms", owner_id=edge_id)
             elif bean_opt is not None:
                 conn_tv = bean_opt[0]
             else:
-                conn_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.connect")
+                conn_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.connect", owner_id=edge_id)
 
             if read_res is not None:
-                read_tv = resolve_time(ctx, read_res, "int_ms")
+                read_tv = resolve_time(ctx, read_res, "int_ms", owner_id=edge_id)
             elif bean_opt is not None:
                 read_tv = bean_opt[1]
             else:
-                read_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.read")
+                read_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.read", owner_id=edge_id)
 
             retries: list[RetryPolicy] = []
             if retryer_res is not None and "NEVER_RETRY" not in retryer_res.value:
@@ -144,7 +145,7 @@ def extract_feign(ctx: ScanContext) -> None:
                 extra_caps.append(("openfeign-circuitbreaker-timelimiter", tl_tv))
 
             edge = Edge(
-                id=f"{svc.node_id}->{callee}:{jf.qualified_name(t)}",
+                id=edge_id,
                 caller=svc.node_id,
                 callee=callee,
                 kind="FEIGN",
@@ -179,7 +180,6 @@ def _arg_str(svc: Service, raw: str | None, index=None, jf=None, owner=None, vis
 
 def _first_client_prop(ctx: ScanContext, svc: Service, names: list[str | None], prop: str):
     roots_hit: list[str] = []
-    chosen = None
     for root in FEIGN_CONFIG_ROOTS:
         if svc.props.has_prefix(root):
             roots_hit.append(root)

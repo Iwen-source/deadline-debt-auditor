@@ -26,6 +26,7 @@ class JavaIndex:
         self.types = {}
         self.asts = {}
         self.issues = []
+        self.read_errors: dict[str, list[tuple[str, str]]] = {}
         self.constants = {}
         parser = Parser(Language(tree_sitter_java.language())) if Parser else None
         for module in modules:
@@ -36,6 +37,7 @@ class JavaIndex:
                     source = file.read_text(encoding="utf-8")
                 except (OSError, UnicodeError) as err:
                     self.issues.append((rel, f"Java源码不可读: {err}"))
+                    self.read_errors.setdefault(module.rel, []).append((rel, str(err)))
                     continue
                 jf = JavaFile(source, rel)
                 files.append(jf)
@@ -292,7 +294,7 @@ class JavaIndex:
                         forwarded[target] = value
         result = []
         for meta in declaration.annotations:
-            for original, args in self.enable_annotations(source, meta, visible, seen | {fqcn}):
+            for _original, args in self.enable_annotations(source, meta, visible, seen | {fqcn}):
                 args.update(forwarded)
                 result.append((annotation, args))
         return result
@@ -315,7 +317,7 @@ class JavaIndex:
                     fields = self.receiver_fields(jf, member, visible)
                     for method in member.members:
                         if method.kind == "method":
-                            for fqcn, called, field_ev, call_ev in self.method_calls(jf, member, method, fields):
+                            for fqcn, _called, field_ev, call_ev in self.method_calls(jf, member, method, fields):
                                 usage.setdefault(fqcn, []).extend([field_ev, call_ev])
         for fqcn, entries in visible.items():
             for module, jf, member in entries:

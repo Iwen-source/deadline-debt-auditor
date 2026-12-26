@@ -6,9 +6,7 @@ from urllib.parse import urlsplit
 
 from .graph import Graph
 from .model import (
-    IDEMPOTENT,
     METHOD_CLASSES,
-    NON_IDEMPOTENT,
     Chain,
     Edge,
     method_class,

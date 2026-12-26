@@ -309,8 +309,6 @@ def test_p0_2_definite_replaces_possible_without_pollution_and_retains_forked_ov
     assert "3700" in bo[0].message and "4700" in bo[0].message
 
     # 2. 先 MED/POSSIBLE 后 MED/DEFINITE 合并：无“待核实的候选风险：”污染且 assumptions == []
-    c1_gap = Chain("c_gap", "gw:g", ["gw:g", "svc:ord", "svc:prod"], ["e_gw", "e_p"], IDEMPOTENT, analysis_gaps=["路由歧义"])
-    # 降级为 POSSIBLE MED 的 c1_gap 在前，DEFINITE 的 c2 在后（把 c2 也改为 MED/DEFINITE 通过 MULTI_LAYER_RETRY 验证）
     g2 = Graph()
     g2.add_node(Node("gw:g", "GW", "g"))
     g2.add_node(Node("svc:ord", "SVC", "ord"))
@@ -1086,3 +1084,196 @@ def test_p1_11_check_env_prerelease_compatible_and_invalid_spec():
     assert mod._satisfies("0.26.1", "~=0.26.0") is True
     assert mod._satisfies("0.27.0", "~=0.26.0") is False
     assert mod._satisfies("1.0.0", "??1.0") is False
+
+
+# ==================== P2-1 ~ P2-7 回归测试 ====================
+def test_p2_1_frontend_overrides_active_and_defaults_docs_sync(work_tmp):
+    # 1. 前端单次覆盖 timeout 写入 ctx.frontend_overrides 并在 report.md 渲染 [FRONTEND_OVERRIDE]
+    _write(work_tmp, "web/package.json", '{"name":"web","dependencies":{"axios":"1"}}')
+    _write(
+        work_tmp,
+        "web/src/api.ts",
+        "import axios from 'axios';\nconst api = axios.create({ timeout: 2000 });\napi.post('/upload', {}, { timeout: 15000 });\n",
+    )
+    res = run_scan(work_tmp, deterministic=True)
+    assert res.ctx.frontend_overrides
+    assert "[FRONTEND_OVERRIDE]" in res.markdown
+
+    # 2. defaults.json 与 references/defaults.md 全部 ID 及 status 100% 一致
+    import json
+
+    repo_root = Path(__file__).resolve().parents[2]
+    items = json.loads((repo_root / "scripts/dda/data/defaults.json").read_text(encoding="utf-8"))
+    md_text = (repo_root / "references/defaults.md").read_text(encoding="utf-8")
+    md_rows: dict[str, str] = {}
+    for line in md_text.splitlines():
+        m = re.match(r"^\|\s*`([^`]+)`\s*\|[^|]+\|[^|]+\|\s*(corroborated|unverified)\s*\|", line)
+        if m:
+            md_rows[m.group(1)] = m.group(2)
+    json_rows = {item["id"]: item["status"] for item in items}
+    assert md_rows == json_rows
+
+
+def test_p2_2_unit_suspicious_binds_edge_and_loadbalancer_hystrix_per_client(work_tmp):
+    # 1. UNIT_SUSPICIOUS 携带 edge_ids 并支持按边抑制
+    repo = work_tmp / "unit-edge"
+    _write(
+        repo,
+        "order/src/main/resources/application.yml",
+        """spring:
+  application: {name: order}
+  cloud:
+    openfeign:
+      client:
+        config:
+          default: {connect-timeout: 5, read-timeout: 1000}
+""",
+    )
+    _write(
+        repo,
+        "order/src/main/java/demo/C.java",
+        """package demo;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.GetMapping;
+@FeignClient(name = "prod")
+interface ProdClient { @GetMapping("/p") String p(); }
+""",
+    )
+    _write(repo, "prod/src/main/resources/application.yml", "spring:\n  application: {name: prod}\n")
+    _write(repo, ".dda.yml", "suppress:\n  - rule: UNIT_SUSPICIOUS\n    edge: ProdClient\n    reason: 已核对单位\n")
+    res = run_scan(repo, deterministic=True)
+    us = [f for f in res.findings if f.rule == "UNIT_SUSPICIOUS"]
+    assert len(us) == 1
+    assert us[0].edge_ids and "ProdClient" in us[0].edge_ids[0]
+    assert us[0].suppressed is True
+
+    # 2. LoadBalancer 识别父 POM 继承的 spring-retry、保留 PLACEHOLDER_DEFAULT，并支持客户端级 Hystrix 命令键
+    repo_lb = work_tmp / "lb-hystrix"
+    _write(
+        repo_lb,
+        "pom.xml",
+        "<project><groupId>com.demo</groupId><artifactId>parent</artifactId><version>1.0.0</version><packaging>pom</packaging>"
+        "<dependencies><dependency><groupId>org.springframework.retry</groupId><artifactId>spring-retry</artifactId><version>2.0.0</version></dependency></dependencies></project>",
+    )
+    _write(
+        repo_lb,
+        "order/pom.xml",
+        "<project><parent><groupId>com.demo</groupId><artifactId>parent</artifactId><version>1.0.0</version></parent><artifactId>order</artifactId></project>",
+    )
+    _write(
+        repo_lb,
+        "order/src/main/resources/application.yml",
+        """spring:
+  application: {name: order}
+  cloud:
+    openfeign:
+      client:
+        config:
+          default: {connect-timeout: 200, read-timeout: 2000}
+    loadbalancer:
+      retry:
+        max-retries-on-same-service-instance: "${LB_SAME:1}"
+        max-retries-on-next-service-instance: 0
+feign:
+  hystrix: {enabled: true}
+hystrix:
+  command:
+    default:
+      execution: {isolation: {thread: {timeoutInMilliseconds: 5000}}}
+    ProdClient:
+      execution: {isolation: {thread: {timeoutInMilliseconds: 800}}}
+""",
+    )
+    _write(
+        repo_lb,
+        "order/src/main/java/demo/C.java",
+        """package demo;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.GetMapping;
+@FeignClient(name = "prod")
+interface ProdClient { @GetMapping("/p") String p(); }
+""",
+    )
+    _write(repo_lb, "prod/src/main/resources/application.yml", "spring:\n  application: {name: prod}\n")
+    res_lb = run_scan(repo_lb, deterministic=True)
+    f_edge = next(e for e in res_lb.ctx.graph.edges.values() if e.kind == "FEIGN")
+    lb_rp = next(r for r in f_edge.retries if r.mechanism == "lb-retry")
+    assert lb_rp.source == SourceKind.PLACEHOLDER_DEFAULT
+    hy_cap = next(tv for lbl, tv in f_edge.extra_caps if lbl == "hystrix-timeout")
+    assert (hy_cap.interval.lo, hy_cap.interval.hi) == (800.0, 800.0)
+
+
+def test_p2_3_config_rejects_malformed_threshold_string(work_tmp):
+    from dda.config import load_config
+
+    cfg_file = work_tmp / ".dda.yml"
+    cfg_file.write_text('thresholds:\n  amplification: "1.2.3"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="thresholds.amplification"):
+        load_config(cfg_file)
+
+
+def test_p2_4_axios_retry_member_expr_comment_op_and_delay_local_const(work_tmp):
+    from dda.extractors.frontend_axios import _parse_axios_retry
+
+    # 1. 成员表达式首参 + 动态配置对象识别，且不被嵌套回调中的 retries 字段干扰
+    ctx = _mk_ctx(Graph())
+    ev = Evidence("src/api.ts", 10, "axios-retry", "axiosRetry(client.http, opts)")
+    rp_dyn = _parse_axios_retry(ctx, "client.http, opts", ev, {})
+    assert rp_dyn.source == SourceKind.UNKNOWN and rp_dyn.attempts.has_inf
+
+    rp_nested = _parse_axios_retry(
+        ctx,
+        "api, { retryCondition: (e) => { const x = { retries: 99 }; return false; } }",
+        ev,
+        {},
+    )
+    # 顶层未声明 retries，应取默认 3+1=4 而非嵌套对象里的 99
+    assert rp_nested.attempts.hi == 4
+
+    # 2. 循环条件含行内注释 + delay 辅助函数内局部变量声明
+    _write(work_tmp, "web/package.json", '{"name":"web","dependencies":{"axios":"1"}}')
+    _write(
+        work_tmp,
+        "web/src/api.ts",
+        """import axios from 'axios';
+const api = axios.create({ baseURL: 'http://localhost:8080', timeout: 2000 });
+function waitBackoff(base) {
+  const ms = base * 2;
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+export async function run() {
+  for (let i = 0; i /* inline comment */ < 3; i /* c */ += 1) {
+    try { return await api.get('/x'); }
+    catch (e) { await waitBackoff(150); }
+  }
+}
+""",
+    )
+    _write(work_tmp, "svc/src/main/resources/application.yml", "spring:\n  application: {name: svc}\nserver: {port: 8080}\n")
+    res = run_scan(work_tmp, deterministic=True)
+    fe_edge = next(e for e in res.ctx.graph.edges.values() if e.kind == "FE_SVC")
+    assert fe_edge.retries[0].attempts.hi == 3
+    assert fe_edge.retries[0].backoff_ms[0] == Interval.exact(300)
+
+
+def test_p2_5_large_file_guard_and_java_cache_reuse(work_tmp):
+    from dda.discover import walk
+
+    repo = work_tmp / "large-guard"
+    _write(repo, "web/package.json", '{"name":"web","dependencies":{"axios":"1"}}')
+    _write(repo, "web/src/ok.ts", "import axios from 'axios';\naxios.get('http://localhost:9000/ok');\n")
+    _write(repo, "web/src/huge.js", "a" * 2048)
+
+    skipped_large: list[str] = []
+    _, fronts = walk(repo, [], max_file_bytes=1024, skipped_large_files=skipped_large)
+    assert any(p.endswith("huge.js") for p in skipped_large)
+    assert all(p.name != "huge.js" for p in fronts[0].src_files)
+
+    # Service.java() 复用 JavaIndex 缓存对象，不重复解析
+    repo_j = work_tmp / "java-reuse"
+    _write(repo_j, "svc/src/main/resources/application.yml", "spring:\n  application: {name: svc}\n")
+    _write(repo_j, "svc/src/main/java/demo/A.java", "package demo;\nclass A {}\n")
+    res = run_scan(repo_j, deterministic=True)
+    svc = res.ctx.services["svc"]
+    assert svc.java(res.ctx.root) == res.ctx.java_index.files[svc.module.rel]
+    assert svc.java(res.ctx.root)[0] is res.ctx.java_index.files[svc.module.rel][0]

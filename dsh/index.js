@@ -12,16 +12,60 @@ export const inject = ['skills']
 
 const SKILL_REL_PATH = ['skills', 'deadline-debt-auditor', 'SKILL.md']
 
+function parseFrontmatter(block) {
+  const meta = {}
+  const lines = block.split(/\r?\n/u)
+  let currentKey = null
+  let blockStyle = null
+  let buf = []
+
+  const flush = () => {
+    if (!currentKey) return
+    const raw = blockStyle === '|'
+      ? buf.join('\n').trim()
+      : buf.map(s => s.trim()).filter(Boolean).join(' ').trim()
+    meta[currentKey] = raw
+    currentKey = null
+    blockStyle = null
+    buf = []
+  }
+
+  for (const line of lines) {
+    if (currentKey && (/^\s+/u.test(line) || line.trim() === '')) {
+      buf.push(line.replace(/^\s+/u, ''))
+      continue
+    }
+    flush()
+    const field = /^(name|description):\s*(.*)$/u.exec(line)
+    if (!field) continue
+    const [, key, rest] = field
+    const trimmed = rest.trim()
+    if (/^[>|][+-]?$/u.test(trimmed)) {
+      currentKey = key
+      blockStyle = trimmed[0]
+      buf = []
+    } else if (trimmed === '') {
+      currentKey = key
+      blockStyle = '>'
+      buf = []
+    } else {
+      const unquoted = trimmed.length >= 2 && (
+        (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+        (trimmed.startsWith("'") && trimmed.endsWith("'"))
+      ) ? trimmed.slice(1, -1) : trimmed
+      meta[key] = unquoted
+    }
+  }
+  flush()
+  return meta
+}
+
 export function loadSkill(packageDir = PACKAGE_DIR) {
   const skillPath = resolve(packageDir, ...SKILL_REL_PATH)
   const text = readFileSync(skillPath, 'utf8')
   const match = FRONTMATTER.exec(text)
   if (!match) throw new Error('SKILL.md 缺少 frontmatter')
-  const meta = {}
-  for (const line of match[1].split(/\r?\n/u)) {
-    const field = /^(name|description):\s*(.+)$/u.exec(line)
-    if (field) meta[field[1]] = field[2].trim()
-  }
+  const meta = parseFrontmatter(match[1])
   if (meta.name !== name || !meta.description) throw new Error('SKILL.md 名称或描述无效')
   const root = resolve(packageDir).replaceAll('\\', '/')
   const location = `本次安装的 Skill 根目录（JSON 字符串）：${JSON.stringify(root)}。\n` +

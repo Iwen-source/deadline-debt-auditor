@@ -6,7 +6,7 @@ from typing import Callable
 from urllib.parse import urlparse
 
 from .. import defaults
-from ..graph import ScanContext, Service
+from ..graph import ScanContext
 from ..interval import Interval
 from ..model import Evidence, Node, SourceKind, TimeValue, Unresolved
 from ..props import Resolved
@@ -41,6 +41,7 @@ def resolve_time(
     kind: str,
     default_id: str | None = None,
     neg_is_unbounded: bool = False,
+    owner_id: str | None = None,
 ) -> TimeValue:
     """将 Resolved 解析为 TimeValue，登记证据与单位可疑检查；缺失时回退默认值表或 UNKNOWN。"""
     if res is None:
@@ -71,14 +72,14 @@ def resolve_time(
         )
         return TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev], "负值配置非法")
 
-    # 登记原始输入用于 UNIT_SUSPICIOUS 检查
+    # 登记原始输入用于 UNIT_SUSPICIOUS 检查（携带可选 owner_id 以便绑定链与按边抑制）
     raw_s = res.value.strip().strip('"').strip("'")
     if kind == "int_seconds":
-        ctx.unit_checks.append(("int_seconds", val / 1000.0, ev))
+        ctx.unit_checks.append(("int_seconds", val / 1000.0, ev, owner_id))
     elif kind == "duration" and re.fullmatch(r"\d+", raw_s):
-        ctx.unit_checks.append(("duration_bare", val, ev))
+        ctx.unit_checks.append(("duration_bare", val, ev, owner_id))
     elif kind == "int_ms":
-        ctx.unit_checks.append(("int_ms", val, ev))
+        ctx.unit_checks.append(("int_ms", val, ev, owner_id))
 
     if val == 0 and default_id == "axios.timeout":
         return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "0 表示不设超时")

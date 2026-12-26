@@ -1,12 +1,27 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
-import { resolve, relative, isAbsolute, join } from 'node:path'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, resolve, relative, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
-import { apply } from '../../dsh/index.js'
+import { apply, loadSkill } from '../../dsh/index.js'
 
 const root = resolve(import.meta.dirname, '../..')
+
+function runNpmPack(scratch, npmCache) {
+  const packArgs = ['pack', '--json', '--ignore-scripts', '--pack-destination', scratch, '--cache', npmCache]
+  if (process.env.npm_execpath) {
+    return JSON.parse(execFileSync(process.execPath, [process.env.npm_execpath, ...packArgs], { cwd: root, encoding: 'utf8' }))[0]
+  }
+  const bundledNpmCli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  if (existsSync(bundledNpmCli)) {
+    return JSON.parse(execFileSync(process.execPath, [bundledNpmCli, ...packArgs], { cwd: root, encoding: 'utf8' }))[0]
+  }
+  const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+  const out = execFileSync(npmBin, packArgs, { cwd: root, encoding: 'utf8' })
+  return JSON.parse(out)[0]
+}
 
 test('注册一次技能，两个独立宿主均可加载，且声明真实引擎依赖', () => {
   const first = []
@@ -39,19 +54,16 @@ test('注册失败能报告错误并允许修复后重试', () => {
 })
 
 test('真实 npm 包搬到含中文和空格的目录后，技能与 Python 报告均可用', async () => {
-  const tempRoot = resolve(root, '.dda')
+  const tempRoot = process.env.DDA_TEST_TMPDIR ? resolve(process.env.DDA_TEST_TMPDIR) : join(tmpdir(), 'dda-plugin-tests')
   mkdirSync(tempRoot, { recursive: true })
   const scratch = mkdtempSync(join(tempRoot, 'plugin-pack-'))
   try {
-    assert.ok(process.env.npm_execpath, '使用 npm test 运行，以定位当前 npm CLI')
-    const packed = JSON.parse(execFileSync(process.execPath, [process.env.npm_execpath,
-      'pack', '--json', '--ignore-scripts', '--pack-destination', scratch,
-      '--cache', resolve(root, '.cache/npm')], { cwd: root, encoding: 'utf8' }))[0]
+    const packed = runNpmPack(scratch, join(scratch, 'npm-cache'))
     const files = new Set(packed.files.map(file => file.path))
     for (const required of ['skills/deadline-debt-auditor/SKILL.md', 'requirements.txt',
       'scripts/check_env.py', 'scripts/dda.py',
       'scripts/dda/js_analysis.py', 'scripts/dda/java_index.py', 'references/formulas.md',
-      'dsh/index.js', 'cordis.patch.yml', '.claude-plugin/plugin.json', 'LICENSE']) {
+      'dsh/index.js', 'cordis.patch.yml', '.claude-plugin/plugin.json', 'CHANGELOG.md', 'LICENSE']) {
       assert.ok(files.has(required), `安装包缺少 ${required}`)
     }
     assert.ok(!files.has('SKILL.md'), 'SKILL.md 应位于 skills/deadline-debt-auditor/ 而非包根目录')
@@ -86,6 +98,26 @@ test('真实 npm 包搬到含中文和空格的目录后，技能与 Python 报�
   } finally {
     const within = relative(tempRoot, scratch)
     assert.ok(within && !within.startsWith('..') && !isAbsolute(within))
+    rmSync(scratch, { recursive: true, force: true })
+  }
+})
+
+test('loadSkill 支持多行 YAML folded/literal frontmatter', () => {
+  const tempRoot = process.env.DDA_TEST_TMPDIR ? resolve(process.env.DDA_TEST_TMPDIR) : join(tmpdir(), 'dda-plugin-tests')
+  mkdirSync(tempRoot, { recursive: true })
+  const scratch = mkdtempSync(join(tempRoot, 'frontmatter-'))
+  try {
+    const skillDir = join(scratch, 'skills', 'deadline-debt-auditor')
+    mkdirSync(skillDir, { recursive: true })
+    writeFileSync(
+      join(skillDir, 'SKILL.md'),
+      '---\nname: "deadline-debt-auditor"\ndescription: >\n  第一行说明\n  第二行说明\n---\n# 正文\n',
+      'utf8',
+    )
+    const skill = loadSkill(scratch)
+    assert.equal(skill.name, 'deadline-debt-auditor')
+    assert.equal(skill.description, '第一行说明 第二行说明')
+  } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
 })

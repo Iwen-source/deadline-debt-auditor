@@ -4,13 +4,42 @@ from __future__ import annotations
 from .. import defaults
 from ..discover import has_dep
 from ..graph import ScanContext, Service
-from ..interval import Interval
 from ..model import RetryPolicy, SourceKind
 from . import register_extractor, resolve_bool, resolve_count, resolve_time
 
 
+def _merge_retry_src(a: SourceKind, b: SourceKind) -> SourceKind:
+    for kind in (SourceKind.UNKNOWN, SourceKind.PLACEHOLDER_DEFAULT, SourceKind.EXPLICIT):
+        if kind in (a, b):
+            return kind
+    return SourceKind.FRAMEWORK_DEFAULT
+
+
+def _resolve_hystrix_timeout(ctx: ScanContext, svc: Service, edge, hy_ev):
+    ps = svc.props
+    callee_name = ctx.graph.nodes[edge.callee].name
+    cmd_keys = ps.children("hystrix.command")
+    candidates: list[str] = []
+    for k in cmd_keys:
+        if k == "default":
+            continue
+        if k == edge.client_name or k == callee_name or k.startswith(f"{edge.client_name}#"):
+            candidates.append(k)
+    hy_to = None
+    for ck in candidates:
+        hy_to = ps.get(f"hystrix.command.{ck}.execution.isolation.thread.timeoutInMilliseconds")
+        if hy_to is not None:
+            break
+    if hy_to is None:
+        hy_to = ps.get("hystrix.command.default.execution.isolation.thread.timeoutInMilliseconds")
+    tv = resolve_time(ctx, hy_to, "int_ms", default_id="hystrix.timeout", owner_id=edge.id)
+    tv.evidence = [hy_ev] + [e for e in tv.evidence if e != hy_ev]
+    return tv
+
+
 @register_extractor("loadbalancer")
 def extract_loadbalancer(ctx: ScanContext) -> None:
+    maven = getattr(ctx.java_index, "maven", None) if ctx.java_index is not None else None
     for svc in ctx.services.values():
         ps = svc.props
         feign_edges = [e for e in ctx.graph.out_edges(svc.node_id) if e.kind == "FEIGN"]
@@ -19,7 +48,11 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
 
         # 1) Spring Cloud LoadBalancer 重试
         lb_enabled_res = ps.get("spring.cloud.loadbalancer.retry.enabled")
-        has_spring_retry = has_dep(svc.module.pom_text, "spring-retry")
+        has_spring_retry = (
+            maven.has_dependency(svc.module.rel, frozenset({"spring-retry"}))
+            if (maven is not None and svc.module.rel in maven.xml)
+            else has_dep(svc.module.pom_text, "spring-retry")
+        )
         if (lb_enabled_res is not None and resolve_bool(lb_enabled_res, False)) or (
             lb_enabled_res is None and ps.has_prefix("spring.cloud.loadbalancer.retry") and has_spring_retry
         ):
@@ -40,9 +73,7 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
             evs.extend(e for e in s_evs + n_evs if e not in evs)
             if all_ops_res:
                 evs.append(ctx.ev(all_ops_res.evidence))
-            src = SourceKind.UNKNOWN if SourceKind.UNKNOWN in (s_src, n_src) else (
-                SourceKind.EXPLICIT if SourceKind.EXPLICIT in (s_src, n_src) else SourceKind.FRAMEWORK_DEFAULT
-            )
+            src = _merge_retry_src(s_src, n_src)
             if attempts.hi > 1:
                 for edge in feign_edges:
                     edge.retries.append(
@@ -75,9 +106,9 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
                 conn_default = edge.timeout.connect and any(e.file == "defaults.json" for e in edge.timeout.connect.evidence)
                 read_default = edge.timeout.read and any(e.file == "defaults.json" for e in edge.timeout.read.evidence)
                 if r_conn and conn_default:
-                    edge.timeout.connect = resolve_time(ctx, r_conn, "int_ms")
+                    edge.timeout.connect = resolve_time(ctx, r_conn, "int_ms", owner_id=edge.id)
                 if r_read and read_default:
-                    edge.timeout.read = resolve_time(ctx, r_read, "int_ms")
+                    edge.timeout.read = resolve_time(ctx, r_read, "int_ms", owner_id=edge.id)
 
                 same_r = ps.get(f"{target}.ribbon.MaxAutoRetries") or ps.get("ribbon.MaxAutoRetries")
                 next_r = ps.get(f"{target}.ribbon.MaxAutoRetriesNextServer") or ps.get("ribbon.MaxAutoRetriesNextServer")
@@ -88,9 +119,7 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
                     all_ops = resolve_bool(all_r, False)
                     att = s_iv.mul(n_iv)
                     evs = list(dict.fromkeys(s_evs + n_evs + ([ctx.ev(all_r.evidence)] if all_r else [])))
-                    src = SourceKind.UNKNOWN if SourceKind.UNKNOWN in (s_src, n_src) else (
-                        SourceKind.EXPLICIT if SourceKind.EXPLICIT in (s_src, n_src) else SourceKind.FRAMEWORK_DEFAULT
-                    )
+                    src = _merge_retry_src(s_src, n_src)
                     if att.hi > 1:
                         edge.retries.append(
                             RetryPolicy(
@@ -108,12 +137,10 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
                             )
                         )
 
-        # 3) 旧栈 Hystrix（feign.hystrix.enabled=true）
+        # 3) 旧栈 Hystrix（feign.hystrix.enabled=true，支持按客户端/服务命令键回退到 default）
         hy_en = ps.get("feign.hystrix.enabled")
         if hy_en and resolve_bool(hy_en, False):
             hy_ev = ctx.ev(hy_en.evidence)
-            hy_to = ps.get("hystrix.command.default.execution.isolation.thread.timeoutInMilliseconds")
-            tv = resolve_time(ctx, hy_to, "int_ms", default_id="hystrix.timeout")
-            tv.evidence = [hy_ev] + [e for e in tv.evidence if e != hy_ev]
             for edge in feign_edges:
+                tv = _resolve_hystrix_timeout(ctx, svc, edge, hy_ev)
                 edge.extra_caps.append(("hystrix-timeout", tv))

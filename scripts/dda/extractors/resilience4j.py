@@ -365,7 +365,7 @@ def _find_called_feign_clients(
                 methods.append(helper)
     hit = {}
     for method in methods:
-        for fqcn, name, field_ev, call_ev in index.method_calls(jf, owner, method, fields):
+        for fqcn, name, _field_ev, _call_ev in index.method_calls(jf, owner, method, fields):
             edge = feign_edges.get(fqcn)
             if edge is None:
                 continue

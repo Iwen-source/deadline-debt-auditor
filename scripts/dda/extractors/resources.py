@@ -45,8 +45,9 @@ def extract_resources(ctx: ScanContext) -> None:
             if ps.has_prefix("spring.datasource.dynamic"):
                 ctx.infos.append(("MULTI_DATASOURCE", f"{svc.name}: 检测到动态多数据源配置，按主 Hikari/MyBatis 超时估算", []))
 
+            rid = f"res:{resource_scope}/db"
             hk_res = ps.get("spring.datasource.hikari.connection-timeout")
-            hk_tv = resolve_time(ctx, hk_res, "int_ms", default_id="hikari.connection-timeout")
+            hk_tv = resolve_time(ctx, hk_res, "int_ms", default_id="hikari.connection-timeout", owner_id=rid)
 
             hit = ps.first(
                 "mybatis-plus.configuration.default-statement-timeout",
@@ -63,7 +64,7 @@ def extract_resources(ctx: ScanContext) -> None:
                 or _has_mybatis_dep(ctx, svc)
             )
             if uses_mybatis:
-                stmt_tv = resolve_time(ctx, stmt_res, "int_seconds", default_id="mybatis.default-statement-timeout")
+                stmt_tv = resolve_time(ctx, stmt_res, "int_seconds", default_id="mybatis.default-statement-timeout", owner_id=rid)
             else:
                 stmt_tv = TimeValue(
                     Interval.unknown(),
@@ -113,8 +114,8 @@ def extract_resources(ctx: ScanContext) -> None:
                 ctx.infos.append(("ALIAS_CONFLICT", f"{svc.name}: 同时存在 spring.data.redis 与 spring.redis，优先取 spring.data.redis", []))
             hit = ps.first("spring.data.redis.timeout", "spring.redis.timeout")
             r_res = hit[1] if hit else None
-            r_tv = resolve_time(ctx, r_res, "duration", default_id="redis.lettuce.timeout")
             rid = f"res:{resource_scope}/redis"
+            r_tv = resolve_time(ctx, r_res, "duration", default_id="redis.lettuce.timeout", owner_id=rid)
             redis_ops = int(svc_ops.get("redis", 1))
             ctx.graph.add_node(
                 Node(

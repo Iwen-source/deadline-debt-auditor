@@ -51,10 +51,11 @@ def extract_gateway(ctx: ScanContext) -> None:
             target_svc = uri[5:].split("/")[0] if uri.startswith("lb://") else None
             callee = ensure_target_node(ctx, target_svc, None if target_svc else uri, ev)
 
+            edge_id = f"{svc.node_id}->{callee}:{rid}"
             m_conn_res = ps.get(f"{rp}.metadata.connect-timeout")
             m_resp_res = ps.get(f"{rp}.metadata.response-timeout")
-            conn = resolve_time(ctx, m_conn_res, "int_ms", neg_is_unbounded=True) if m_conn_res else g_conn
-            resp = resolve_time(ctx, m_resp_res, "int_ms", neg_is_unbounded=True) if m_resp_res else g_resp
+            conn = resolve_time(ctx, m_conn_res, "int_ms", neg_is_unbounded=True, owner_id=edge_id) if m_conn_res else g_conn
+            resp = resolve_time(ctx, m_resp_res, "int_ms", neg_is_unbounded=True, owner_id=edge_id) if m_resp_res else g_resp
 
             endpoints = _extract_predicates(ctx, svc, f"{rp}.predicates")
             route_retries = list(default_retries) + _extract_filters_retries(ctx, svc, f"{rp}.filters")
@@ -63,7 +64,7 @@ def extract_gateway(ctx: ScanContext) -> None:
             if rid_res:
                 evs.append(ctx.ev(rid_res.evidence))
             edge = Edge(
-                id=f"{svc.node_id}->{callee}:{rid}",
+                id=edge_id,
                 caller=svc.node_id,
                 callee=callee,
                 kind="GW_SVC",

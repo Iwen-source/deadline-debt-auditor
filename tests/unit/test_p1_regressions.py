@@ -257,7 +257,6 @@ def test_p2_4_graph_read_error_discover_comment_and_sentinel_line(work_tmp, monk
     # 3. graph.py 读取 Java 文件抛 OSError 时记 PARSE_ERROR gap，不再静默跳过
     repo_j = work_tmp / "unreadable-java"
     _write(repo_j, "svc/src/main/resources/application.yml", "spring:\n  application: {name: svc}\n")
-    bad_java = repo_j / "svc/src/main/java/demo/Bad.java"
     _write(repo_j, "svc/src/main/java/demo/Bad.java", "package demo; class Bad {}")
     orig_read_text = Path.read_text
 
