@@ -30,9 +30,9 @@ def extract_gateway(ctx: ScanContext) -> None:
         ps = svc.props
 
         g_conn = resolve_time(ctx, ps.get(f"{root}.httpclient.connect-timeout"), "int_ms",
-                              default_id="gateway.httpclient.connect-timeout")
+                              default_id="gateway.httpclient.connect-timeout", neg_is_unbounded=True)
         g_resp = resolve_time(ctx, ps.get(f"{root}.httpclient.response-timeout"), "duration",
-                              default_id="gateway.httpclient.response-timeout")
+                              default_id="gateway.httpclient.response-timeout", neg_is_unbounded=True)
 
         default_retries = _extract_filters_retries(ctx, svc, f"{root}.default-filters")
 

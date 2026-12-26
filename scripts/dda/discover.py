@@ -156,6 +156,23 @@ def detect_versions(root: Path, modules: list[Module]) -> VersionInfo:
 
 
 def has_dep(pom_text: str, artifact: str) -> bool:
-    """检查 pom.xml 中是否声明指定 artifactId（先剥离 XML 注释，避免注释误判）。"""
-    cleaned = re.sub(r"<!--.*?-->", "", pom_text, flags=re.S)
-    return f"<artifactId>{artifact}</artifactId>" in cleaned.replace(" ", "")
+    """检查 pom.xml 的有效 <dependencies> 中是否声明指定 artifactId（排除注释、dependencyManagement、exclusions 与 test scope）。"""
+    if not pom_text or not pom_text.strip():
+        return False
+    try:
+        doc = ET.fromstring(pom_text)
+        _strip_ns(doc)
+        for dep in doc.findall("dependencies/dependency"):
+            scope = (dep.findtext("scope") or "compile").strip()
+            if scope == "test":
+                continue
+            art = (dep.findtext("artifactId") or "").strip()
+            if art == artifact:
+                return True
+        return False
+    except ET.ParseError:
+        # 仅在 POM 无法解析为 XML 时做保守回退：剥离注释、dependencyManagement 和 exclusions
+        cleaned = re.sub(r"<!--.*?-->", "", pom_text, flags=re.S)
+        cleaned = re.sub(r"<dependencyManagement\b.*?</dependencyManagement>", "", cleaned, flags=re.S)
+        cleaned = re.sub(r"<exclusions\b.*?</exclusions>", "", cleaned, flags=re.S)
+        return f"<artifactId>{artifact}</artifactId>" in cleaned.replace(" ", "")

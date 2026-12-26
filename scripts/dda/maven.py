@@ -148,6 +148,48 @@ class MavenIndex:
         self._visible[rel] = result
         return result
 
+    def has_dependency(
+        self,
+        rel: str,
+        artifact_ids: set[str] | frozenset[str],
+        *,
+        prefixes: tuple[str, ...] = (),
+    ) -> bool:
+        """沿有效依赖树（含父 POM 与仓内传递模块，忽略 dependencyManagement/exclusions/test）判断依赖是否启用。"""
+        if rel not in self.xml:
+            return False
+
+        def _matches(art: str | None) -> bool:
+            if not art:
+                return False
+            return art in artifact_ids or any(art.startswith(p) for p in prefixes)
+
+        def _is_excluded(group: str | None, art: str | None, excluded: frozenset) -> bool:
+            for eg, ea in excluded:
+                g_ok = eg in (None, "*") or eg == group
+                a_ok = ea in (None, "*") or ea == art
+                if g_ok and a_ok:
+                    return True
+            return False
+
+        pending: list[tuple[str, frozenset, int]] = [(rel, frozenset(), 0)]
+        visited: set[tuple[str, frozenset]] = set()
+        while pending:
+            current, excluded, depth = pending.pop()
+            if (current, excluded) in visited:
+                continue
+            visited.add((current, excluded))
+            for coord, optional, exclusions, scope in self.dependencies(current):
+                group, art = coord[0], coord[1]
+                if _is_excluded(group, art, excluded) or (depth and (optional or scope == "provided")):
+                    continue
+                if _matches(art):
+                    return True
+                candidates = [name for name in self.xml if self.coordinate(name) == coord and all(coord)]
+                if len(candidates) == 1:
+                    pending.append((candidates[0], excluded | frozenset(exclusions), depth + 1))
+        return False
+
     def versions(self, rel: str) -> VersionInfo:
         info = VersionInfo()
         props = self.props(rel)

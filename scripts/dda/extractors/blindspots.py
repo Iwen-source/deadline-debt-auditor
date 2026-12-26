@@ -59,7 +59,12 @@ def extract_blindspots(ctx: ScanContext) -> None:
             ))
 
         # 2) Sentinel 依赖提示
-        has_sentinel_dep = has_dep(svc.module.pom_text, "spring-cloud-starter-alibaba-sentinel")
+        maven = getattr(ctx.java_index, "maven", None) if ctx.java_index is not None else None
+        has_sentinel_dep = (
+            maven.has_dependency(svc.module.rel, frozenset({"spring-cloud-starter-alibaba-sentinel"}))
+            if (maven is not None and svc.module.rel in maven.xml)
+            else has_dep(svc.module.pom_text, "spring-cloud-starter-alibaba-sentinel")
+        )
         has_sentinel_prop = ps.has_prefix("spring.cloud.sentinel")
         if has_sentinel_dep or has_sentinel_prop:
             if has_sentinel_dep:

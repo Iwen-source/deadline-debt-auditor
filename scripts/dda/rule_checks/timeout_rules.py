@@ -44,6 +44,7 @@ def check_budget_overflow(ctx: ScanContext, chains: list[Chain], metrics_map: di
                     ),
                     evidence=evs,
                     suggestion="优先减少内层重试次数（只保留一层重试），再收紧内层单次超时，使内层总最坏耗时 < 外层单次上限 × 0.9。",
+                    gate_eligible=(cert == "DEFINITE"),
                 )
             )
     return out
@@ -115,11 +116,24 @@ def check_unbounded_wait(ctx: ScanContext, chains: list[Chain], metrics_map: dic
     for rid, parts in ctx.resource_parts.items():
         res_node = ctx.graph.nodes[rid]
         bad_parts = []
+        unverified_parts = []
         evs = []
+        unverified_evs = []
         for pname, tv in parts.items():
             if tv.source == SourceKind.UNBOUNDED or (tv.source == SourceKind.FRAMEWORK_DEFAULT and tv.interval.hi >= max_def):
                 bad_parts.append(f"{pname}={tv.interval.fmt()}({tv.source.value})")
                 evs.extend(tv.evidence)
+            else:
+                cand_info = _unverified_default_candidate(tv)
+                if cand_info is not None:
+                    did, cand = cand_info
+                    if cand is None or (isinstance(cand, (int, float)) and cand >= max_def):
+                        cand_desc = "无上限" if cand is None else f"{int(cand)}ms"
+                        unverified_parts.append(f"{pname}=UNKNOWN(候选默认 {cand_desc}, {did})")
+                        unverified_evs.extend(tv.evidence)
+                elif pname == "statement" and tv.source == SourceKind.UNKNOWN and tv.interval.has_inf:
+                    unverified_parts.append(f"{pname}=UNKNOWN(SQL 语句超时未显式配置，由驱动 queryTimeout/socketTimeout 决定)")
+                    unverified_evs.extend(tv.evidence)
         if bad_parts:
             redis_default_note = ""
             if any(e.key == "redis.lettuce.timeout" for e in evs):
@@ -133,6 +147,19 @@ def check_unbounded_wait(ctx: ScanContext, chains: list[Chain], metrics_map: dic
                     message=f"资源 {res_node.name}: 存在无上限或过大默认等待 [{', '.join(bad_parts)}]{redis_default_note}",
                     evidence=list(dict.fromkeys(evs)),
                     suggestion="为 MyBatis 配置 default-statement-timeout（注意单位为秒），并收紧 Hikari connection-timeout / Redis timeout。",
+                )
+            )
+        elif unverified_parts:
+            out.append(
+                Finding(
+                    rule="UNBOUNDED_WAIT",
+                    severity="MED",
+                    certainty="POSSIBLE",
+                    edge_ids=[rid],
+                    message=f"资源 {res_node.name}: 语句/资源等待超时未显式配置，默认行为未经核实 [{', '.join(unverified_parts)}]",
+                    evidence=list(dict.fromkeys(unverified_evs)),
+                    suggestion="核对数据库驱动 queryTimeout/socketTimeout，并为 MyBatis 配置 default-statement-timeout（注意单位为秒）。",
+                    gate_eligible=False,
                 )
             )
     return out
@@ -184,6 +211,7 @@ def check_hidden_default_timelimiter(ctx: ScanContext, chains: list[Chain], metr
                         ),
                         evidence=list(dict.fromkeys(tv.evidence + read_tv.evidence)),
                         suggestion="显式配置 resilience4j.timelimiter.configs.default.timeout-duration，使其与 Feign connect+read 超时对齐。",
+                        gate_eligible=(tv.source != SourceKind.UNKNOWN),
                     )
                 )
     return out

@@ -138,14 +138,18 @@ def run_diff(
 ) -> tuple[dict, str, int]:
     """比较同一环境、同一配置来源的 Git 基线与当前工作区。"""
     root = repo.resolve()
-    sha = _git(root, "rev-parse", "--verify", base_ref).decode("utf-8").strip()
-    changed_raw = _git(root, "diff", "--name-only", "-z", sha).decode("utf-8", "replace").split("\0")
+    if not base_ref or base_ref.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in base_ref):
+        raise DiffError(f"非法的 Git 基线引用: {base_ref!r}")
+    sha = _git(root, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}").decode("utf-8").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{40,64}", sha):
+        raise DiffError(f"无法解析为有效的 Git 提交 SHA: {sha!r}")
+    changed_raw = _git(root, "diff", "--name-only", "-z", sha, "--").decode("utf-8", "replace").split("\0")
     untracked_raw = _git(root, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8", "replace").split("\0")
     changed_files = sorted(set(filter(None, changed_raw + untracked_raw)))
     # 每次在系统临时目录创建独立基线目录，避免写入或污染目标仓库（支持只读仓库）。
     with tempfile.TemporaryDirectory(prefix="dda-base-") as temporary:
         base_dir = Path(temporary).resolve()
-        base_skipped_links = _extract_baseline(_git(root, "archive", "--format=tar", sha), base_dir)
+        base_skipped_links = _extract_baseline(_git(root, "archive", "--format=tar", sha, "--"), base_dir)
 
         def baseline_path(path: Path) -> Path:
             resolved = path.resolve()

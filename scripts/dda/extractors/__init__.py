@@ -63,6 +63,14 @@ def resolve_time(
         )
         return TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev], str(err))
 
+    if val < 0:
+        if neg_is_unbounded:
+            return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "负值表示关闭超时")
+        ctx.unresolved.append(
+            Unresolved("PARSE_ERROR", f"非法负超时 {ev.key}={res.value}", [ev])
+        )
+        return TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev], "负值配置非法")
+
     # 登记原始输入用于 UNIT_SUSPICIOUS 检查
     raw_s = res.value.strip().strip('"').strip("'")
     if kind == "int_seconds":
@@ -72,8 +80,6 @@ def resolve_time(
     elif kind == "int_ms":
         ctx.unit_checks.append(("int_ms", val, ev))
 
-    if neg_is_unbounded and val < 0:
-        return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "负值表示关闭超时")
     if val == 0 and default_id == "axios.timeout":
         return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "0 表示不设超时")
 

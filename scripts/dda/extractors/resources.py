@@ -8,6 +8,26 @@ from ..model import Node, SourceKind, TimeValue
 from . import register_extractor, resolve_time
 
 
+MYBATIS_ARTIFACTS = frozenset({
+    "mybatis",
+    "mybatis-spring",
+    "mybatis-spring-boot-starter",
+    "mybatis-plus",
+    "mybatis-plus-boot-starter",
+    "mybatis-plus-spring-boot3-starter",
+    "mapper-spring-boot-starter",
+})
+MYBATIS_PREFIXES = ("mybatis-",)
+
+
+def _has_mybatis_dep(ctx: ScanContext, svc) -> bool:
+    maven = getattr(ctx.java_index, "maven", None) if ctx.java_index is not None else None
+    if maven is not None and svc.module.rel in maven.xml:
+        return maven.has_dependency(svc.module.rel, MYBATIS_ARTIFACTS, prefixes=MYBATIS_PREFIXES)
+    pom_text = svc.module.pom_text or ""
+    return any(has_dep(pom_text, art) for art in MYBATIS_ARTIFACTS)
+
+
 @register_extractor("resources")
 def extract_resources(ctx: ScanContext) -> None:
     local_ops_cfg = ctx.cfg.get("local_ops", {})
@@ -40,8 +60,7 @@ def extract_resources(ctx: ScanContext) -> None:
                 has_mybatis_cfg
                 or stmt_res is not None
                 or not pom_text.strip()
-                or has_dep(pom_text, "mybatis")
-                or has_dep(pom_text, "mybatis-plus")
+                or _has_mybatis_dep(ctx, svc)
             )
             if uses_mybatis:
                 stmt_tv = resolve_time(ctx, stmt_res, "int_seconds", default_id="mybatis.default-statement-timeout")

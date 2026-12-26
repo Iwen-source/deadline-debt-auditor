@@ -89,7 +89,8 @@ def evaluate_rules(ctx: ScanContext, chains: list[Chain], metrics_map: dict[str,
             if finding.severity == "HIGH":
                 finding.severity = "MED"
             finding.gate_eligible = False
-            finding.message = "待核实的候选风险：" + finding.message
+            if not finding.message.startswith("待核实的候选风险："):
+                finding.message = "待核实的候选风险：" + finding.message
         elif finding.certainty != "DEFINITE":
             finding.gate_eligible = False
 
@@ -118,16 +119,32 @@ def evaluate_rules(ctx: ScanContext, chains: list[Chain], metrics_map: dict[str,
         if dedup_key in dedup:
             existing = dedup[dedup_key]
             existing.chain_ids = sorted(set(existing.chain_ids) | set(f.chain_ids))
-            existing.assumptions = list(dict.fromkeys([*existing.assumptions, *f.assumptions]))
-            existing.gate_eligible = existing.gate_eligible or f.gate_eligible
-            if SEVERITY_ORDER[f.severity] > SEVERITY_ORDER[existing.severity]:
+            existing.evidence = list(dict.fromkeys([*existing.evidence, *f.evidence]))
+            f_rank = (f.gate_eligible, f.certainty == "DEFINITE", SEVERITY_ORDER[f.severity])
+            e_rank = (existing.gate_eligible, existing.certainty == "DEFINITE", SEVERITY_ORDER[existing.severity])
+            if f_rank > e_rank:
+                was_possible = existing.certainty != "DEFINITE"
                 existing.severity = f.severity
                 existing.certainty = f.certainty
+                existing.gate_eligible = f.gate_eligible
                 existing.message = f.message
-            if existing.gate_eligible:
-                existing.certainty = "DEFINITE"
+                if f.certainty == "DEFINITE" and was_possible:
+                    existing.assumptions = list(f.assumptions)
+                else:
+                    existing.assumptions = list(dict.fromkeys([*existing.assumptions, *f.assumptions]))
+            elif f_rank == e_rank:
+                if f.certainty != "DEFINITE" or f.assumptions:
+                    existing.assumptions = list(dict.fromkeys([*existing.assumptions, *f.assumptions]))
+                if (
+                    f.rule in ("BUDGET_OVERFLOW", "RETRY_AMPLIFICATION", "MULTI_LAYER_RETRY")
+                    and f.message not in existing.message
+                ):
+                    existing.message = f"{existing.message}；另见：{f.message}"
             else:
-                existing.certainty = "POSSIBLE"
+                if existing.certainty != "DEFINITE":
+                    existing.assumptions = list(dict.fromkeys([*existing.assumptions, *f.assumptions]))
+            if existing.certainty != "DEFINITE":
+                existing.gate_eligible = False
                 if existing.severity == "HIGH":
                     existing.severity = "MED"
         else:

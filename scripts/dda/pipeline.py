@@ -182,11 +182,15 @@ def run_scan(
         ctx.degraded = ctx.degraded or deg
         probed.append((mod, ps0, act, ufiles, unres, deg))
 
+    gw_artifacts = frozenset({"spring-cloud-starter-gateway", "spring-cloud-starter-gateway-server-webflux"})
     for mod, ps0, act, ufiles, unres, _ in probed:
         name_res = ps0.get("spring.application.name")
-        is_gw = has_dep(mod.pom_text, "spring-cloud-starter-gateway") or has_dep(
-            mod.pom_text, "spring-cloud-starter-gateway-server-webflux"
-        ) or ps0.has_prefix("spring.cloud.gateway")
+        has_gw_dep = (
+            maven.has_dependency(mod.rel, gw_artifacts)
+            if mod.rel in maven.xml
+            else any(has_dep(mod.pom_text, a) for a in gw_artifacts)
+        )
+        is_gw = has_gw_dep or ps0.has_prefix("spring.cloud.gateway")
         if name_res is None and not is_gw:
             # 无 spring.application.name 的普通库模块不建服务节点，但保留解析错误
             ctx.unresolved.extend(u for u in unres if u.kind == "PARSE_ERROR")

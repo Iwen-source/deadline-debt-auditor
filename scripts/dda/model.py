@@ -294,6 +294,10 @@ class Finding:
     gate_eligible: bool = True
     assumptions: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if self.certainty != "DEFINITE":
+            self.gate_eligible = False
+
     @property
     def key(self) -> tuple:
         return (self.rule, tuple(self.edge_ids), self.method_class, self.message)

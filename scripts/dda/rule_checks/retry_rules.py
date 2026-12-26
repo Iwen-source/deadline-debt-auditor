@@ -38,6 +38,7 @@ def check_retry_amplification(ctx: ScanContext, chains: list[Chain], metrics_map
                 message=f"链路 [{path_str}] ({ch.method_class}) 重试放大倍数 = {cm.amplification.fmt('x')} > 阈值 {int(th)}x",
                 evidence=list(dict.fromkeys(evs)),
                 suggestion="全链路只保留离故障最近的一层重试，其余层重试次数设为 0（总尝试 N=1）。",
+                gate_eligible=(cert == "DEFINITE"),
             )
         )
     return out
@@ -68,6 +69,7 @@ def check_multi_layer_retry(ctx: ScanContext, chains: list[Chain], metrics_map: 
                         message=f"同一调用边 {caller.name}->{callee.name} 叠加多层重试机制: {mechs}",
                         evidence=list(dict.fromkeys(evs)),
                         suggestion="同一客户端边只保留一种重试机制（如保留 Resilience4j，关闭 LoadBalancer/Feign Retryer 重试）。",
+                        gate_eligible=(cert == "DEFINITE"),
                     )
                 )
 
@@ -97,6 +99,7 @@ def check_multi_layer_retry(ctx: ScanContext, chains: list[Chain], metrics_map: 
                     message=f"跨层重复重试 ({ch.method_class}): {' 与 '.join(parts)}",
                     evidence=list(dict.fromkeys(evs)),
                     suggestion="建议只保留最靠近下游故障点的客户端层重试，取消前端/网关层自动重试。",
+                    gate_eligible=(cert == "DEFINITE"),
                 )
             )
     return out
@@ -120,7 +123,7 @@ def check_non_idempotent_retry(ctx: ScanContext, chains: list[Chain], metrics_ma
         write_eps = [ep for ep in edge.endpoints
                      if (ep.method is None or method_class(ep.method) == NON_IDEMPOTENT)
                      and any((not r.endpoints or ep.label in r.endpoints)
-                             and (r.applies_to_methods is None or ep.method is None or ep.method in r.applies_to_methods)
+                             and (r.applies_to_methods is None or ep.method is None or ep.method.upper() in {m.upper() for m in r.applies_to_methods})
                              for r in rps)]
         if edge.endpoints and not write_eps:
             continue
@@ -147,6 +150,7 @@ def check_non_idempotent_retry(ctx: ScanContext, chains: list[Chain], metrics_ma
                 ),
                 evidence=list(dict.fromkeys(evs or edge.evidence)),
                 suggestion="对 POST/PATCH 写接口关闭自动重试，或先引入 Idempotency-Key + 服务端幂等去重后再开启重试。",
+                gate_eligible=(cert == "DEFINITE"),
             )
         )
     return out
@@ -163,41 +167,47 @@ def check_no_backoff_jitter(ctx: ScanContext, chains: list[Chain], metrics_map: 
             if rp.attempts.hi <= 1:
                 continue
             if not rp.backoff_applicable:
+                cert = "DEFINITE" if rp.attempts.lo > 1 else "POSSIBLE"
                 out.append(
                     Finding(
                         rule="NO_BACKOFF_JITTER",
                         severity="INFO",
-                        certainty="DEFINITE" if rp.attempts.lo > 1 else "POSSIBLE",
+                        certainty=cert,
                         edge_ids=[edge.id],
                         message=f"{caller.name} -> {callee.name} ({rp.mechanism}): 该重试机制本身无退避配置项（风险在于重试本身）",
                         evidence=list(dict.fromkeys(rp.evidence)),
                         suggestion="LoadBalancer/Ribbon 重试不支持退避；如需带退避的重试请关闭该层并改由 Resilience4j 控制。",
+                        gate_eligible=(cert == "DEFINITE"),
                     )
                 )
                 continue
             no_delay = (not rp.backoff_ms) or all(b.hi == 0 for b in rp.backoff_ms)
             if no_delay:
+                cert = "DEFINITE" if rp.attempts.lo > 1 else "POSSIBLE"
                 out.append(
                     Finding(
                         rule="NO_BACKOFF_JITTER",
                         severity="MED",
-                        certainty="DEFINITE" if rp.attempts.lo > 1 else "POSSIBLE",
+                        certainty=cert,
                         edge_ids=[edge.id],
                         message=f"{caller.name} -> {callee.name} ({rp.mechanism}): 重试无退避延迟（失败后立即重试）",
                         evidence=list(dict.fromkeys(rp.evidence)),
                         suggestion="启用指数退避（如起步 100–500ms、乘数 2）并打开随机抖动，避免故障瞬间打爆下游。",
+                        gate_eligible=(cert == "DEFINITE"),
                     )
                 )
             elif not rp.jitter:
+                cert = "DEFINITE" if rp.attempts.lo > 1 else "POSSIBLE"
                 out.append(
                     Finding(
                         rule="NO_BACKOFF_JITTER",
                         severity="LOW",
-                        certainty="DEFINITE" if rp.attempts.lo > 1 else "POSSIBLE",
+                        certainty=cert,
                         edge_ids=[edge.id],
                         message=f"{caller.name} -> {callee.name} ({rp.mechanism}): 重试配置了退避但未开启随机抖动（jitter）",
                         evidence=list(dict.fromkeys(rp.evidence)),
                         suggestion="开启随机抖动（如 Resilience4j enable-randomized-wait: true），打散并发重试波峰。",
+                        gate_eligible=(cert == "DEFINITE"),
                     )
                 )
     return out
