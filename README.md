@@ -108,13 +108,14 @@ deadline-debt-auditor/
 ├── .github/workflows/               # GitHub Actions CI（pytest / Node / Java / POSIX 冒烟）
 ├── references/                      # 规则说明 (rules.md)、公式口径 (formulas.md)、框架默认值 (defaults.md)、实测验证 (validation.md)
 ├── scripts/
+│   ├── check_env.py                 # 零依赖 Python 环境与依赖自检脚本
 │   ├── dda.py                       # CLI 入口脚本
 │   └── dda/
 │       ├── cli.py / config.py       # 子命令 (scan / diff / explain) 与 .dda.yml 配置加载
 │       ├── model.py / units.py      # 核心数据模型与时长/单位解析
 │       ├── defaults.py / data/defaults.json # 框架默认值加载与带出处默认值表
 │       ├── maven.py / java_index.py # 模块可见性、共享类型与使用方绑定
-│       ├── js_analysis.py           # 前端跨文件请求、覆盖、路由推断与有界控制流
+│       ├── js_analysis.py / js_analyzer/ # 前端跨文件请求、覆盖、路由推断与有界控制流
 │       ├── analysis.py              # 按因果范围传播分析缺口
 │       ├── pipeline.py              # 端到端扫描管线编排
 │       ├── discover.py / loaders.py # 多模块服务发现与外部配置快照加载
@@ -122,7 +123,7 @@ deadline-debt-auditor/
 │       ├── extractors/              # 7 类提取器 (frontend_axios / gateway / feign / loadbalancer / resilience4j / resources / blindspots)
 │       ├── graph.py / chains.py     # 服务依赖图与候选链路推导
 │       ├── interval.py / calculator.py # 区间耗时与重试放大计算模型
-│       ├── rules.py / solver.py / diff.py # 风险规则、SLO 预算求解与基线差异
+│       ├── rules.py / rule_checks/ / solver.py / diff.py # 风险规则、SLO 预算求解与基线差异
 │       └── report.py                # Markdown / JSON 源码证据报告生成
 └── tests/                           # unit / rules / e2e (fx-basic, fx-healthy, fx-acceptance, fx-acceptance-raw) / plugin (DSH 打包注册) / integration (axios + shared-feign + Spring AOP)
 ```
@@ -141,6 +142,7 @@ $env:TEMP = (Resolve-Path .cache/tmp).Path
 $env:TMP = $env:TEMP
 python -m venv .venv
 .venv/Scripts/python.exe -m pip install --cache-dir .cache/pip -r requirements.txt
+.venv/Scripts/python.exe scripts/check_env.py
 .venv/Scripts/python.exe scripts/dda.py scan tests/fixtures/fx-basic --deterministic --out .dda/demo
 ```
 
@@ -256,7 +258,7 @@ frontend_targets:
 
 只改超时或重试预算时，同一请求保留稳定身份，显示 `CHANGED`。新增未知输入记录在 `analysis_regressions` / `possible_slo_breaches`，不把分析退化直接当成确定 SLO 超限。扫描不完整时，不确认消失的问题已修复。
 
-仓内配置读取对应 Git 历史版本；仓外配置是两侧共享覆盖，不能代替历史配置快照。Diff 会在目标项目 `.dda` 内创建并清理基线临时目录（对只读仓库不可用）。基线与工作区采用同一符号链接策略：放行指向仓库内的链接，跳过指向仓库外的链接并在报告中输出跳过项且标为分析不完整（Python 3.10.12+ / 3.11.4+ / 3.12+ 使用标准库 `tarfile.data_filter`，更早 3.10/3.11 补丁版使用等价安全过滤）。
+仓内配置读取对应 Git 历史版本；仓外配置是两侧共享覆盖，不能代替历史配置快照。`scan` / `diff` 省略 `--out` 时默认写入系统临时目录（不写入业务仓库），`diff` 基线展开也在系统临时目录完成（支持只读仓库）。基线与工作区采用同一符号链接策略：放行指向仓库内的链接，跳过指向仓库外的链接并在报告中输出跳过项且标为分析不完整（Python 3.10.12+ / 3.11.4+ / 3.12+ 使用标准库 `tarfile.data_filter`，更早 3.10/3.11 补丁版使用等价安全过滤）。
 
 ## 作为 Agent Skill 使用
 
@@ -278,15 +280,29 @@ dsh plugin add github:Iwen-source/deadline-debt-auditor
 使用已授权的虚拟环境准备依赖，再扫描 prod 环境并解释结果和未知项。
 ```
 
-手动准备依赖时，在自己选择的目录创建虚拟环境，再以该环境的 Python 运行：
+手动准备依赖时，先运行零依赖自检脚本，再在自己选择的目录创建虚拟环境并安装依赖：
 
 ```bash
-python -m pip install -r "<Skill安装目录>/requirements.txt"
-python "<Skill安装目录>/scripts/dda.py" --version  # 输出 dda 1.4.0
-python "<Skill安装目录>/scripts/dda.py" scan "<项目目录>" --profile prod --out "<报告目录>"
+python "<Skill安装目录>/scripts/check_env.py"
+python -m venv "<虚拟环境目录>"
+"<虚拟环境Python>" -m pip install -r "<Skill安装目录>/requirements.txt"
+"<虚拟环境Python>" "<Skill安装目录>/scripts/check_env.py"
+"<虚拟环境Python>" "<Skill安装目录>/scripts/dda.py" --version  # 输出 dda 1.4.1
+"<虚拟环境Python>" "<Skill安装目录>/scripts/dda.py" scan "<项目目录>" --profile prod --out "<报告目录>"
 ```
 
-这里的 `python` 应指向已准备好的虚拟环境。Skill 文件位于标准路径 `skills/deadline-debt-auditor/SKILL.md`（清单声明 `"skills": ["./skills/"]`）。**宿主验证边界**：DSH 插件安装与 profile 配置树挂载已在本机 `dsh 0.3.0-rc.4`（隔离 `DSH_HOME`）完成实测（`dsh plugin add` + `--dump-config`），尚未在真实 LLM 对话中做端到端自动触发验证；Claude Code 宿主（`.claude-plugin/plugin.json`、`marketplace.json`）已完成标准目录结构、清单校验与 npm 打包搬移验证，尚未在真实 Claude Code 客户端做安装实测。注册技能成功只能证明宿主找到了说明文件，不能代替依赖检查或一次实际扫描。DSH 市场采用独立仓库审核收录，提交申请和正式上架是两个状态；GitHub 安装入口不依赖市场审核完成。
+这里的 `<虚拟环境Python>` 应指向已准备好的虚拟环境（Linux/macOS 为 `<虚拟环境目录>/bin/python`，Windows 为 `<虚拟环境目录>/Scripts/python.exe`）。Skill 文件位于标准路径 `skills/deadline-debt-auditor/SKILL.md`（清单声明 `"skills": ["./skills/"]`）。
+
+### Claude Code 插件安装
+
+本仓库按 Claude Code 插件市场结构提供 `.claude-plugin/marketplace.json`、`.claude-plugin/plugin.json` 与 `skills/deadline-debt-auditor/SKILL.md`，可在 Claude Code 中通过以下命令添加市场并安装：
+
+```text
+/plugin marketplace add Iwen-source/deadline-debt-auditor
+/plugin install deadline-debt-auditor@iwen-deadline-skills
+```
+
+**宿主验证边界**：DSH 插件安装与 profile 配置树挂载已在本机 `dsh 0.3.0-rc.4`（隔离 `DSH_HOME`）完成实测（`dsh plugin add` + `--dump-config`），尚未在真实 LLM 对话中做端到端自动触发验证；Claude Code 宿主已完成标准目录结构、清单校验与 npm 打包搬移验证，尚未在真实 Claude Code 客户端运行 `claude plugin validate` 或实机安装测试。注册技能成功只能证明宿主找到了说明文件，不能代替依赖检查或一次实际扫描。DSH 市场采用独立仓库审核收录，提交申请和正式上架是两个状态；GitHub 安装入口不依赖市场审核完成。
 
 ### 其他宿主
 
@@ -322,7 +338,7 @@ node tests/integration/axios_retry.mjs .dda/runtime
 ./tests/integration/spring/run.ps1
 ```
 
-GitHub Actions 在 Linux / Windows、Python 3.10 / 3.13 上运行测试，3.13 同时执行 Node 对照（`request_oracle.py` 与 `axios_retry.mjs`），另有 `posix-readme-smoke`（Ubuntu 原生 `bash` 逐字执行本 README 的 POSIX 命令并校验退出码）、Java 17 共享 Feign 集成（`shared-feign`）与 Resilience4j AOP 对照（`spring-aop`）任务。当前 CI 未包含 macOS runner、覆盖率门禁与独立 linter。详细验证边界与脱敏实测说明见 [验证说明](references/validation.md)。测试通过仅证明这些已验证行为，不代表任意项目、框架版本或生产负载均已覆盖。
+GitHub Actions 在 Linux / Windows / macOS、Python 3.10 / 3.13 上运行测试、覆盖率统计与静态语法 lint（`ruff` + `compileall`），3.13 同时执行 Node 对照（`request_oracle.py` 与 `axios_retry.mjs`），另有 `posix-readme-smoke`（Ubuntu 原生 `bash` 逐字执行本 README 的 POSIX 命令并校验退出码）、Java 17 共享 Feign 集成（`shared-feign`）与 Resilience4j AOP 对照（`spring-aop`）任务。版本变更记录见 [CHANGELOG.md](CHANGELOG.md)，详细验证边界与脱敏实测说明见 [验证说明](references/validation.md)。测试通过仅证明这些已验证行为，不代表任意项目、框架版本或生产负载均已覆盖。
 
 ## 退出码与边界
 

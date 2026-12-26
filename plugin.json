@@ -1,6 +1,6 @@
 {
   "name": "deadline-debt-auditor",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Spring Cloud 与 axios 超时、重试和等待预算审查技能，需要 Python 3.10+ 及随包依赖。",
   "author": {"name": "Iwen-source"},
   "homepage": "https://github.com/Iwen-source/deadline-debt-auditor",

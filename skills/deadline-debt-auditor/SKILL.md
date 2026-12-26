@@ -9,17 +9,31 @@ description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运�
 
 ## 工作流
 
-先定位本工具包的安装根目录（包含 `scripts/`、`references/` 和 `requirements.txt`；本文件位于 `<skill_dir>/skills/deadline-debt-auditor/SKILL.md`，即向上两级为 `<skill_dir>`），下文 `<skill_dir>` 均指该包根目录，不是被审查项目。DSH 插件会提供绝对安装路径；其他宿主按 `SKILL.md` 位置定位。扫描前确认使用 Python 3.10+，并已在宿主授权的环境安装 `requirements.txt`；插件被发现不等于 Python 依赖已准备好。
+先定位本工具包的安装根目录（包含 `scripts/`、`references/` 和 `requirements.txt`；本文件位于 `<skill_dir>/skills/deadline-debt-auditor/SKILL.md`，即向上两级为 `<skill_dir>`），下文 `<skill_dir>` 均指该包根目录，不是被审查项目。DSH 插件会提供绝对安装路径；其他宿主按 `SKILL.md` 位置定位。
 
-先查看构建模块、实际 HTTP 入口和客户端类型，确定环境与部署依据。需要完整依赖时安装本工具包的 `requirements.txt`，使用宿主已授权的虚拟环境与缓存位置。不要执行被审查项目的 JS、构建脚本或任意表达式来推断配置。
+扫描前先运行无依赖环境检查脚本核验 Python 3.10+ 与 `requirements.txt`：
 
-1. 运行扫描，明确业务仓库、环境与入口（写入被审查仓库 `<repo>/.dda/report` 前请先征得用户确认，或优先使用仓外/临时目录作为 `--out`）：
+```bash
+python <skill_dir>/scripts/check_env.py
+```
+
+若退出码为 `1`（缺少依赖或版本不匹配），在宿主授权的目录创建虚拟环境并安装依赖，后续步骤统一使用该虚拟环境的 Python（插件被发现不等于依赖已准备好）：
+
+```bash
+python -m venv <venv_dir>
+<venv_python> -m pip install -r "<skill_dir>/requirements.txt"
+<venv_python> "<skill_dir>/scripts/check_env.py"
+```
+
+先查看构建模块、实际 HTTP 入口和客户端类型，确定环境与部署依据。不要执行被审查项目的 JS、构建脚本或任意表达式来推断配置。
+
+1. 运行扫描，明确业务仓库、环境与入口（省略 `--out` 时默认写入系统临时目录，不修改被审查仓库；如需写入指定路径请显式传入 `--out`）：
 
    ```bash
-   python <skill_dir>/scripts/dda.py scan <repo> --profile prod --out <report_dir>
+   <venv_python> <skill_dir>/scripts/dda.py scan <repo> --profile prod --out <report_dir>
    ```
 
-   注：CLI 省略 `--out` 时默认写入 `<repo>/.dda/report`。环境不确定时用 `--all-profiles`；本地 Nacos 等快照用 `--extra-config <文件或目录>`，支持仓库内外路径及重复指定。按目标预算讨论时加 `--slo 3000`，单位毫秒且必须大于零。
+   注：环境不确定时用 `--all-profiles`；本地 Nacos 等快照用 `--extra-config <文件或目录>`，支持仓库内外路径及重复指定。按目标预算讨论时加 `--slo 3000`，单位毫秒且必须大于零。
 
 2. 先读扫描状态和输入质量，再读问题与逐跳推导。核对服务、请求入口、环境、配置来源、未解析项及路径截断。检查请求级 `endpoints` / `request_scope`、目标 `binding_status` / `binding_evidence` 和 `analysis_gaps`；不能用实例默认值代替逐请求覆盖。`partial` / `unsupported` 不表示安全；显式入口未匹配是参数错误。
 
@@ -38,15 +52,15 @@ description: 审查 Spring Cloud 与 axios 项目的超时和重试配置，运�
 
    汇报受影响候选链、配置事实、模型耗时、最多尝试次数及条件、剩余工作估算与 `file:line`。给出需要核对的业务证据和联动修改建议。用户只要求审查时交付建议；已授权修改时按授权范围推进，避免重复要求笼统确认。
 
-5. 修改前保留 Git 基线，修改后复核（`diff` 会在目标 `<repo>/.dda` 内创建并清理基线临时目录，对只读仓不可用，执行前请先确认）：
+5. 修改前保留 Git 基线，修改后复核（`diff` 仅在系统临时目录展开基线，不写入目标仓库，支持只读仓库）：
 
    ```bash
-   python <skill_dir>/scripts/dda.py diff <repo> --base <修改前的Git引用> --all-profiles --out <report_dir>
+   <venv_python> <skill_dir>/scripts/dda.py diff <repo> --base <修改前的Git引用> --all-profiles --out <report_dir>
    ```
 
    读取 `diff.md` / `diff.json` 的逐环境结果；`--base HEAD` 适用于尚未提交的修改。Diff 的 SLO 门禁阻断新增或恶化的确定超限；`analysis_regressions` 和 `possible_slo_breaches` 表示需要补证据，不能把解析退化当成已证实故障。既有未恶化超限仍需说明。仓库外快照是共享覆盖，不能声称完成历史快照比较。基线与工作区统一放行仓内符号链接、跳过指向仓外的链接，并在报告中记录跳过项（`SKIPPED_SYMLINK`）且标为分析不完整。
 
-scan / explain 读取业务源码和配置；scan 写报告到 `--out`，diff 还会在目标 `.dda` 内创建并清理独立基线临时目录。
+scan / explain / diff 均只读业务源码和配置；省略 `--out` 时报告默认写入系统临时目录，显式传入 `--out` 时写入指定目录。
 
 ## 结果表达
 

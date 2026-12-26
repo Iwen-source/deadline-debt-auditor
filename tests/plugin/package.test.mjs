@@ -48,7 +48,8 @@ test('真实 npm 包搬到含中文和空格的目录后，技能与 Python 报�
       'pack', '--json', '--ignore-scripts', '--pack-destination', scratch,
       '--cache', resolve(root, '.cache/npm')], { cwd: root, encoding: 'utf8' }))[0]
     const files = new Set(packed.files.map(file => file.path))
-    for (const required of ['skills/deadline-debt-auditor/SKILL.md', 'requirements.txt', 'scripts/dda.py',
+    for (const required of ['skills/deadline-debt-auditor/SKILL.md', 'requirements.txt',
+      'scripts/check_env.py', 'scripts/dda.py',
       'scripts/dda/js_analysis.py', 'scripts/dda/java_index.py', 'references/formulas.md',
       'dsh/index.js', 'cordis.patch.yml', '.claude-plugin/plugin.json', 'LICENSE']) {
       assert.ok(files.has(required), `安装包缺少 ${required}`)

@@ -1,4 +1,4 @@
-"""Git 基线与工作区的环境、链路指标和风险对比；临时文件保留在目标仓库 .dda 内。"""
+"""Git 基线与工作区的环境、链路指标和风险对比；基线临时目录位于系统临时目录，不写入目标仓库。"""
 from __future__ import annotations
 
 import io
@@ -139,11 +139,8 @@ def run_diff(
     changed_raw = _git(root, "diff", "--name-only", "-z", sha).decode("utf-8", "replace").split("\0")
     untracked_raw = _git(root, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8", "replace").split("\0")
     changed_files = sorted(set(filter(None, changed_raw + untracked_raw)))
-    dda_dir = root / ".dda"
-    dda_dir.mkdir(parents=True, exist_ok=True)
-
-    # 每次使用独立目录，避免覆盖既有文件或并发比较的基线。
-    with tempfile.TemporaryDirectory(prefix="base-", dir=dda_dir) as temporary:
+    # 每次在系统临时目录创建独立基线目录，避免写入或污染目标仓库（支持只读仓库）。
+    with tempfile.TemporaryDirectory(prefix="dda-base-") as temporary:
         base_dir = Path(temporary).resolve()
         base_skipped_links = _extract_baseline(_git(root, "archive", "--format=tar", sha), base_dir)
 

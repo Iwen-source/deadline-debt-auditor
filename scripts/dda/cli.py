@@ -4,13 +4,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 import traceback
 from pathlib import Path
 
 from . import __version__
 from .diff import DiffError, run_diff
+from .model import stable_id
 from .pipeline import ScanResult, discover_all_profiles, run_scan
 from .report import build_json_report, render_json, render_markdown
+
+
+def _default_out_dir(repo: Path, cmd: str) -> Path:
+    """默认报告输出至系统临时目录，避免在被审查业务仓库内写入文件。"""
+    tag = stable_id(repo.as_posix(), n=8)
+    return Path(tempfile.gettempdir()) / "deadline-debt-auditor" / f"{repo.name}-{tag}" / cmd
 
 
 def _add_common_scan_args(p: argparse.ArgumentParser) -> None:
@@ -23,7 +31,7 @@ def _add_common_scan_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--entry", action="append", default=None, help="限定入口（前端应用名、服务名或网关路由 id）")
     p.add_argument("--slo", type=int, default=None, help="端到端 SLO（毫秒），给出时运行预算求解器")
     p.add_argument("--config", default=None, help=".dda.yml 路径（默认 <repo>/.dda.yml）")
-    p.add_argument("--out", default=None, help="报告输出目录（默认 <repo>/.dda/report）")
+    p.add_argument("--out", default=None, help="报告输出目录（默认写入系统临时目录，不修改目标仓库）")
     p.add_argument("--format", default="md,json", help="输出格式：md,json / md / json")
     p.add_argument("--fail-on", choices=("high", "med", "low", "none"), default="high", help="阻断退出码(2)阈值")
     p.add_argument("--deterministic", action="store_true", help="确定性输出（省略时间戳与绝对路径，供黄金测试对比）")
@@ -136,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"非法 --format: {args.format}")
 
         if args.cmd == "scan":
-            out_dir = Path(args.out) if args.out else (repo / ".dda" / "report")
+            out_dir = Path(args.out) if args.out else _default_out_dir(repo, "scan")
 
             if args.all_profiles:
                 profs = discover_all_profiles(repo, cfg_path, extra_paths)
@@ -198,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
             return res.exit_code
 
         if args.cmd == "diff":
-            out_dir = Path(args.out) if args.out else (repo / ".dda" / "report")
+            out_dir = Path(args.out) if args.out else _default_out_dir(repo, "diff")
             jdata, md, code = run_diff(
                 repo, base_ref=args.base, profile=args.profile, frontend_mode=args.frontend_mode,
                 extra_configs=extra_paths, entries=args.entry, slo_ms=args.slo, config_path=cfg_path,
