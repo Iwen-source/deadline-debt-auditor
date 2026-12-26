@@ -78,7 +78,23 @@ def _build_tar(entries: list[tuple[str, bytes | str, bytes]]) -> bytes:
     return buf.getvalue()
 
 
-def test_extract_baseline_allows_internal_skips_external_and_rejects_dangerous(work_tmp):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_extract_baseline_allows_internal_skips_external_and_rejects_dangerous(work_tmp, monkeypatch, legacy):
+    if legacy:
+        if hasattr(tarfile, "fully_trusted_filter"):
+            # 新版解释器模拟旧版默认解压行为，避免触发 3.14 默认策略变更警告。
+            monkeypatch.setattr(tarfile.TarFile, "extraction_filter", staticmethod(tarfile.fully_trusted_filter))
+        monkeypatch.delattr(tarfile, "data_filter", raising=False)
+        original_symlink = os.symlink
+
+        def native_symlink(target, destination):
+            if os.name == "nt":
+                # Windows 可成功创建含正斜杠却无法读取的相对链接；无创建权限时也要检出该问题。
+                assert "/" not in target, "Windows 相对链接目标必须使用本机路径分隔符"
+            return original_symlink(target, destination)
+
+        monkeypatch.setattr(os, "symlink", native_symlink)
+
     tar_ok = _build_tar([
         ("svc/src/main/resources/application.yml", "../../../../shared/application.yml", tarfile.SYMTYPE),
         ("shared/application.yml", b"spring:\n  application: {name: svc}\n", tarfile.REGTYPE),

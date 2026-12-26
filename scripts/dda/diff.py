@@ -77,6 +77,9 @@ def _extract_baseline(tar_bytes: bytes, base_dir: Path) -> list[str]:
                 if joined == ".." or joined.startswith("../") or joined.startswith("/"):
                     skipped_links.append(member.name)
                     continue
+                if member.issym():
+                    # 旧版 tarfile 不转换分隔符，Windows 会创建含正斜杠却无法读取的相对链接。
+                    member.linkname = str(Path(member.linkname))
                 link_paths.add(norm_name)
             safe_members.append(member)
         for member in safe_members:
