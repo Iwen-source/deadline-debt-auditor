@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 from .analysis import ALL_DIMENSIONS, chain_analysis_gaps, edge_analysis_gaps
 from .graph import ScanContext
@@ -112,7 +113,7 @@ def evaluate_rules(ctx: ScanContext, chains: list[Chain], metrics_map: dict[str,
                 cids.extend(edge_to_chains.get(eid, []))
                 cids.extend(res_to_chains.get(eid, []))
             f.chain_ids = sorted(set(cids))
-        dedup_key = (f.rule, tuple(f.edge_ids), f.method_class)
+        dedup_key: tuple[Any, ...] = (f.rule, tuple(f.edge_ids), f.method_class)
         # 同规则同边若 message 区分（如 NO_BACKOFF vs NO_JITTER 或不同属性 UNIT_SUSPICIOUS），把 severity/首证据纳入键
         if f.rule in ("NO_BACKOFF_JITTER", "UNIT_SUSPICIOUS", "INEFFECTIVE_TIMELIMITER", "ALIAS_CONFLICT"):
             dedup_key = (f.rule, tuple(f.edge_ids), f.severity, f.message)

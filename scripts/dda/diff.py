@@ -166,18 +166,36 @@ def run_diff(
             raise DiffError("指定的仓库内 --extra-config 在 Git 基线中不存在，无法完成同口径对比")
         configured_paths = list(extra_configs or []) + ([config_path] if config_path else [])
         shared_override = any(not p.resolve().is_relative_to(root) for p in configured_paths)
-        profiles = [profile]
+        profiles: list[str | None] = [profile]
         if all_profiles:
-            profiles = sorted(set(discover_all_profiles(root, config_path, extra_configs)) |
-                              set(discover_all_profiles(base_dir, baseline_config, baseline_extra)))
+            profiles = list(sorted(set(discover_all_profiles(root, config_path, extra_configs)) |
+                                   set(discover_all_profiles(base_dir, baseline_config, baseline_extra))))
         reports = {}
         markdown = []
         for selected in profiles:
-            common = dict(profile=selected, frontend_mode=frontend_mode, entries=entries,
-                          slo_ms=slo_ms, fail_on=fail_on, deterministic=deterministic)
-            base_res = run_scan(base_dir, extra_configs=baseline_extra, config_path=baseline_config, **common)
+            base_res = run_scan(
+                base_dir,
+                profile=selected,
+                frontend_mode=frontend_mode,
+                entries=entries,
+                extra_configs=baseline_extra,
+                slo_ms=slo_ms,
+                config_path=baseline_config,
+                fail_on=fail_on,
+                deterministic=deterministic,
+            )
             _record_skipped_links(base_res, base_skipped_links, "基线")
-            head_res = run_scan(root, extra_configs=extra_configs, config_path=config_path, **common)
+            head_res = run_scan(
+                root,
+                profile=selected,
+                frontend_mode=frontend_mode,
+                entries=entries,
+                extra_configs=extra_configs,
+                slo_ms=slo_ms,
+                config_path=config_path,
+                fail_on=fail_on,
+                deterministic=deterministic,
+            )
             data, md, code = _compare_results(
                 base_ref, sha, changed_files, base_res, head_res, slo_ms, fail_on,
                 base_skipped_links=base_skipped_links,
@@ -313,10 +331,11 @@ def _compare_results(
             or bm.amplification.to_json() != hm.amplification.to_json()
             or bm.max_zombie.to_json() != hm.max_zombie.to_json()
         ):
+            bm_wall_fmt = bm_wall.fmt() if bm_wall is not None else bm.user_worst.fmt()
             deltas.append({
                 "path": path_s, "method_class": s_key[1], "status": "CHANGED",
                 "user_worst": f"{bm.user_worst.fmt()} -> {hm.user_worst.fmt()}",
-                "user_worst_wall": f"{bm_wall.fmt()} -> {hm_wall.fmt()}",
+                "user_worst_wall": f"{bm_wall_fmt} -> {hm_wall.fmt()}",
                 "amplification": f"{bm.amplification.fmt('x')} -> {hm.amplification.fmt('x')}",
                 "max_zombie": f"{bm.max_zombie.fmt()} -> {hm.max_zombie.fmt()}",
             })

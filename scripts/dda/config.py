@@ -35,12 +35,13 @@ DEFAULTS = {
 def _unflatten(facts) -> dict:
     root: dict = {}
     for f in facts:
-        cur = root
+        cur: object = root
         parts = re.findall(r"[^.\[\]]+|\[\d+\]", f.key)
         for i, p in enumerate(parts):
             last = i == len(parts) - 1
             nxt_is_idx = not last and parts[i + 1].startswith("[")
             if p.startswith("["):
+                assert isinstance(cur, list)
                 idx = int(p[1:-1])
                 while len(cur) <= idx:
                     cur.append({} if not last else None)
@@ -51,6 +52,7 @@ def _unflatten(facts) -> dict:
                         cur[idx] = [] if nxt_is_idx else {}
                     cur = cur[idx]
             else:
+                assert isinstance(cur, dict)
                 if last:
                     cur[p] = f.value
                 else:
@@ -62,7 +64,7 @@ def _unflatten(facts) -> dict:
 
 def load_config(path: Path | None) -> tuple[dict, list[str]]:
     """返回 (合并后的配置, 警告列表)。"""
-    cfg = deepcopy(DEFAULTS)
+    cfg: dict = deepcopy(DEFAULTS)
     warns: list[str] = []
     if not path or not path.exists():
         return cfg, warns

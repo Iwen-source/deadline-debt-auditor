@@ -35,20 +35,23 @@ _NEVER_RETRY = object()
 
 @register_extractor("feign")
 def extract_feign(ctx: ScanContext) -> None:
+    java_index = ctx.java_index
+    if java_index is None:
+        return
     markers = [m.lower() for m in ctx.cfg.get("idempotency_markers", [])]
     for svc in ctx.services.values():
         bean_configs, global_beans = _scan_config_beans(ctx, svc)
         cb_enabled, cb_ev = _circuitbreaker_enabled(ctx, svc)
 
-        for jf, t, binding, binding_evidence, gaps in ctx.java_index.candidates(ctx, svc):
+        for jf, t, binding, binding_evidence, gaps in java_index.candidates(ctx, svc):
             fa = ann(t, "FeignClient")
             if not fa:
                 continue
             ev = ctx.ev(Evidence(jf.rel, fa.line, f"@FeignClient({t.name})", fa.raw))
             name_expr = fa.args.get("name") or fa.args.get("value")
-            visible = ctx.java_index.visible_types(svc.module)
+            visible = java_index.visible_types(svc.module)
             def argument(expression, _svc=svc, _jf=jf, _t=t, _visible=visible):
-                return _arg_str(_svc, expression, ctx.java_index, _jf, _t, _visible)
+                return _arg_str(_svc, expression, java_index, _jf, _t, _visible)
             raw_name = argument(name_expr)
             ctx_id = argument(fa.args.get("contextId")) or raw_name or t.name
             url_expr = fa.args.get("url")
@@ -84,7 +87,7 @@ def extract_feign(ctx: ScanContext) -> None:
             bean_ret = None
             has_client_ret = False
             for cn in cfg_classes:
-                resolved = ctx.java_index.resolve(jf, cn, visible)
+                resolved = java_index.resolve(jf, cn, visible)
                 if resolved in bean_configs:
                     bean_opt = bean_opt or bean_configs[resolved].get("options")
                     if not has_client_ret and "retryer" in bean_configs[resolved]:
@@ -259,9 +262,12 @@ def _default_feign_retryer(ctx: ScanContext, evs: list[Evidence], src: SourceKin
 def _scan_config_beans(ctx: ScanContext, svc: Service) -> tuple[dict[str, dict], dict]:
     by_class: dict[str, dict] = {}
     global_beans: dict = {}
-    visible = ctx.java_index.maven.visible(svc.module.rel)
+    java_index = ctx.java_index
+    if java_index is None:
+        return by_class, global_beans
+    visible = java_index.maven.visible(svc.module.rel)
     local = {jf.rel for jf in svc.java(ctx.root)}
-    for jf in [jf for rel in sorted(visible) for jf in ctx.java_index.files.get(rel, [])]:
+    for jf in [jf for rel in sorted(visible) for jf in java_index.files.get(rel, [])]:
         for t in jf.types():
             is_global = ann(t, "Configuration") is not None
             info: dict = {}

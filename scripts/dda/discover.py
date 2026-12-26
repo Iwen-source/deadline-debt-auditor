@@ -174,9 +174,11 @@ def walk(
                 pkg = {}
             if not isinstance(pkg, dict):
                 pkg = {}
-            deps = {
-                **(pkg.get("dependencies") if isinstance(pkg.get("dependencies"), dict) else {}),
-                **(pkg.get("devDependencies") if isinstance(pkg.get("devDependencies"), dict) else {}),
+            raw_deps = pkg.get("dependencies")
+            raw_dev_deps = pkg.get("devDependencies")
+            deps: dict[str, str] = {
+                **(raw_deps if isinstance(raw_deps, dict) else {}),
+                **(raw_dev_deps if isinstance(raw_dev_deps, dict) else {}),
             }
             direct_fe = "vue" in deps or "axios" in deps
             if direct_fe:

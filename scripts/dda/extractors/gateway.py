@@ -91,7 +91,8 @@ def _predicate_gaps(svc: Service, prefix: str) -> list[str]:
         name = svc.props.get(f"{prefix}[{index}].name")
         if short is None and name is None:
             break
-        value = short or name
+        value = short if short is not None else name
+        assert value is not None
         kind = value.value.split('=', 1)[0].strip().lower()
         if kind in seen:
             gaps.append(f"同一路由重复 {kind} 谓词，其 AND 交集尚未完整求值")

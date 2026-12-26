@@ -11,6 +11,7 @@ import re
 import sys
 import tarfile
 from pathlib import Path
+from typing import Any
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 REQUIREMENTS_FILE = SKILL_ROOT / "requirements.txt"
@@ -56,6 +57,7 @@ def _ver_key(ver: str) -> tuple | None:
     pre_l = m.group("pre_l")
     post_n = m.group("post_n")
     dev_n = m.group("dev_n")
+    stage: tuple[Any, ...]
     if pre_l is None and post_n is None and dev_n is not None:
         stage = (0, 0, int(dev_n or 0))
     elif pre_l is not None:

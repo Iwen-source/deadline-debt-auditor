@@ -13,7 +13,7 @@ from .extractors import run_all_extractors
 from .graph import ScanContext, Service
 from .interval import Interval
 from .model import Chain, ChainMetrics, Evidence, Finding, Node, SourceKind, Unresolved, stable_id
-from .props import EXTS, build_property_set, extract_profile_names, list_profiles, read_config_file
+from .props import EXTS, PropertySet, build_property_set, extract_profile_names, list_profiles, read_config_file
 from .report import build_json_report, compute_exit_code, render_markdown, scan_status
 from .rules import evaluate_rules
 from .solver import ChainSolveResult, solve_for_chains
@@ -198,7 +198,7 @@ def run_scan(
     staged_services = []
 
     # 第一遍：加载每个模块基础配置以识别服务名、端口、是否网关
-    probed: list[tuple[Module, object, list[str], list[str], list[Unresolved], bool]] = []
+    probed: list[tuple[Module, PropertySet, list[str], list[str], list[Unresolved], bool]] = []
     for mod in modules:
         ps0, act, ufiles, unres, deg = build_property_set(
             mod.rel or root.name, mod.resource_dir, root, eff_profile, [], cfg.get("env") or {}, force_fallback_yaml
@@ -284,7 +284,7 @@ def run_scan(
         )
         staged_services.append(svc)
 
-    service_names = {}
+    service_names: dict[str, list[Service]] = {}
     for svc in staged_services:
         service_names.setdefault(svc.name.lower(), []).append(svc)
     for svc in staged_services:
@@ -369,8 +369,11 @@ def run_scan(
     solver_res = solve_for_chains(ctx, chains, metrics_map, slo_ms) if slo_ms is not None else None
 
     # 诊断同样需要可追溯原文，不能输出指向不存在证据的 JSON 引用。
-    for record in [*ctx.unresolved, *findings]:
-        for evidence in record.evidence:
+    for u_item in ctx.unresolved:
+        for evidence in u_item.evidence:
+            ctx.ev(evidence)
+    for f_item in findings:
+        for evidence in f_item.evidence:
             ctx.ev(evidence)
     ctx.unresolved = list({(u.kind, u.message, u.impact, tuple(e.id for e in u.evidence)): u
                            for u in ctx.unresolved}.values())

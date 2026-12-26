@@ -50,8 +50,9 @@ def extract_blindspots(ctx: ScanContext) -> None:
                 )
             )
         config_uri = ps.get('spring.cloud.config.uri')
-        if config_server or config_uri:
-            ev = ctx.ev((config_server or config_uri).evidence)
+        cfg_res = config_server or config_uri
+        if cfg_res is not None:
+            ev = ctx.ev(cfg_res.evidence)
             ctx.unresolved.append(Unresolved(
                 'REMOTE_CONFIG',
                 f'{svc.name}: 使用 Spring Cloud Config Server，远程生效配置需导出快照核对',

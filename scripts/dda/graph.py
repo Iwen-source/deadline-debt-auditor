@@ -3,11 +3,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .discover import FrontendApp, Module, VersionInfo
 from .javasrc import JavaFile
 from .model import Edge, Evidence, Node, Unresolved
 from .props import PropertySet
+
+if TYPE_CHECKING:
+    from .java_index import JavaIndex
 
 
 @dataclass
@@ -73,7 +77,7 @@ class ScanContext:
     graph: Graph = field(default_factory=Graph)
     unresolved: list[Unresolved] = field(default_factory=list)
     evidence: dict[str, Evidence] = field(default_factory=dict)
-    unit_checks: list[tuple[str, float, Evidence]] = field(default_factory=list)   # (kind, 解析值, 证据)
+    unit_checks: list[tuple[str, float, Evidence] | tuple[str, float, Evidence, str | None]] = field(default_factory=list)   # (kind, 解析值, 证据[, owner_id])
     ineffective_tl: list[tuple[str, Evidence, str]] = field(default_factory=list)  # (edge_id, 证据, 原因)
     resource_parts: dict[str, dict] = field(default_factory=dict)
     frontend_overrides: list[Evidence] = field(default_factory=list)
@@ -82,7 +86,7 @@ class ScanContext:
     frontend_stats: dict[str, int] = field(default_factory=dict)
     modules: list[Module] = field(default_factory=list)
     module_versions: dict[str, VersionInfo] = field(default_factory=dict)
-    java_index: object | None = None
+    java_index: JavaIndex | None = None
     skipped_links: list[str] = field(default_factory=list)
 
     def ev(self, e: Evidence) -> Evidence:

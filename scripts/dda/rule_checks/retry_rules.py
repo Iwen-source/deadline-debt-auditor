@@ -81,13 +81,13 @@ def check_multi_layer_retry(ctx: ScanContext, chains: list[Chain], metrics_map: 
             cert = "DEFINITE" if sum(1 for em in r_ems if em.attempts.lo > 1) >= 2 else "POSSIBLE"
             sev = "MED" if cert == "DEFINITE" else "LOW"
             eids = [em.edge_id for em in r_ems]
-            evs: list[Evidence] = []
+            chain_evs: list[Evidence] = []
             parts: list[str] = []
             for em in r_ems:
                 ed = ctx.graph.edges[em.edge_id]
                 parts.append(f"{ctx.graph.nodes[ed.caller].name}->{ctx.graph.nodes[ed.callee].name}(N={em.attempts.fmt('')})")
                 for r in active_retries(ed, ch.method_class):
-                    evs.extend(r.evidence)
+                    chain_evs.extend(r.evidence)
             out.append(
                 Finding(
                     rule="MULTI_LAYER_RETRY",
@@ -97,7 +97,7 @@ def check_multi_layer_retry(ctx: ScanContext, chains: list[Chain], metrics_map: 
                     method_class=ch.method_class,
                     chain_ids=[ch.id],
                     message=f"跨层重复重试 ({ch.method_class}): {' 与 '.join(parts)}",
-                    evidence=list(dict.fromkeys(evs)),
+                    evidence=list(dict.fromkeys(chain_evs)),
                     suggestion="建议只保留最靠近下游故障点的客户端层重试，取消前端/网关层自动重试。",
                     gate_eligible=(cert == "DEFINITE"),
                 )

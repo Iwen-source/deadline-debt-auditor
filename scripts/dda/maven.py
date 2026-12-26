@@ -94,8 +94,12 @@ class MavenIndex:
 
     def coordinate(self, rel: str) -> tuple[str | None, str | None, str | None]:
         doc = self.xml[rel]
-        return tuple(substitute(self._raw_coord(doc, key), self.props(rel))
-                     for key in ("groupId", "artifactId", "version"))
+        p = self.props(rel)
+        return (
+            substitute(self._raw_coord(doc, "groupId"), p),
+            substitute(self._raw_coord(doc, "artifactId"), p),
+            substitute(self._raw_coord(doc, "version"), p),
+        )
 
     def _managed_versions(
         self,
@@ -141,7 +145,10 @@ class MavenIndex:
         for item in reversed(self.lineage(rel)):
             doc = self.xml[item]
             for dep in doc.findall("dependencies/dependency"):
-                key = tuple(substitute(dep.findtext(k), props) for k in ("groupId", "artifactId"))
+                key: tuple[str | None, str | None] = (
+                    substitute(dep.findtext("groupId"), props),
+                    substitute(dep.findtext("artifactId"), props),
+                )
                 declared[key] = dep
         for key, dep in declared.items():
             scope = substitute(dep.findtext("scope") or "compile", props)
@@ -159,7 +166,7 @@ class MavenIndex:
         if rel in self._visible:
             return self._visible[rel]
         result = {rel}
-        pending = [(rel, frozenset(), 0)]
+        pending: list[tuple[str, frozenset[tuple[str | None, str | None]], int]] = [(rel, frozenset(), 0)]
         visited = set()
         while pending:
             current, excluded, depth = pending.pop()
@@ -234,6 +241,8 @@ class MavenIndex:
             declarations = ([parent] if parent is not None else []) + doc.findall("dependencyManagement/dependencies/dependency") + doc.findall("dependencies/dependency")
             for dep in declarations:
                 artifact = dep.findtext("artifactId")
+                if not artifact:
+                    continue
                 field = mappings.get(artifact)
                 if field and getattr(info, field) is None:
                     value = substitute(dep.findtext("version"), props)

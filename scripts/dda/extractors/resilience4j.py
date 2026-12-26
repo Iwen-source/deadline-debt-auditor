@@ -29,6 +29,9 @@ def _is_async_return(return_type: str) -> bool:
 
 @register_extractor("resilience4j")
 def extract_resilience4j(ctx: ScanContext) -> None:
+    java_index = ctx.java_index
+    if java_index is None:
+        return
     for svc in ctx.services.values():
         retry_map = _build_retry_policies(ctx, svc)
         tl_map = _build_timelimiters(ctx, svc)
@@ -36,14 +39,14 @@ def extract_resilience4j(ctx: ScanContext) -> None:
         feign_edges = {e.request_scope or e.client_name: e for e in clients}
 
         covered: dict[str, set[str]] = {}
-        visible = ctx.java_index.visible_types(svc.module)
+        visible = java_index.visible_types(svc.module)
         for jf in svc.java(ctx.root):
             consts = _file_string_consts(jf)
             for t in jf.types():
                 if t.type_kind not in ("class", "interface", "record"):
                     continue
                 is_feign_iface = t.type_kind == "interface" and ann(t, "FeignClient") is not None
-                fields = ctx.java_index.receiver_fields(jf, t, visible) if not is_feign_iface else {}
+                fields = java_index.receiver_fields(jf, t, visible) if not is_feign_iface else {}
                 methods_by_name: dict[str, list[Member]] = {}
                 for m_item in t.members:
                     if m_item.kind == "method":
@@ -149,10 +152,10 @@ def extract_resilience4j(ctx: ScanContext) -> None:
 
         # 已单独展开的 Endpoint 从无作用域边移除，未加注解的方法仍保留原始策略。
         for edge in feign_edges.values():
-            labels = covered.get(edge.id, set())
-            if not labels:
+            covered_labels = covered.get(edge.id, set())
+            if not covered_labels:
                 continue
-            edge.endpoints = [ep for ep in edge.endpoints if ep.label not in labels]
+            edge.endpoints = [ep for ep in edge.endpoints if ep.label not in covered_labels]
             if not edge.endpoints:
                 ctx.graph.edges.pop(edge.id, None)
         # 实例配置仅定义策略，不能单凭名字相同推断已在调用中启用。
@@ -363,7 +366,7 @@ def _find_called_feign_clients(
         for helper in methods_by_name.get(call.group(1), ()):
             if helper is not m and helper not in methods:
                 methods.append(helper)
-    hit = {}
+    hit: dict[str, tuple[Edge, list[str]]] = {}
     for method in methods:
         for fqcn, name, _field_ev, _call_ev in index.method_calls(jf, owner, method, fields):
             edge = feign_edges.get(fqcn)

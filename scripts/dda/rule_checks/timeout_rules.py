@@ -84,7 +84,7 @@ def check_unbounded_wait(ctx: ScanContext, chains: list[Chain], metrics_map: dic
             r_info = _unverified_default_candidate(tp.read)
             if c_info is not None and r_info is not None:
                 for label, tv, (did, cand) in (("connect", tp.connect, c_info), ("read/response", tp.read, r_info)):
-                    cand_desc = "无上限" if cand is None else f"{int(cand)}ms"
+                    cand_desc = f"{int(cand)}ms" if isinstance(cand, (int, float)) else "无上限"
                     unverified_parts.append(f"{label}=UNKNOWN(候选默认 {cand_desc}, {did})")
                     unverified_evs.extend(tv.evidence)
         if bad_parts:
@@ -231,7 +231,7 @@ def check_unit_suspicious(ctx: ScanContext, chains: list[Chain], metrics_map: di
         seen_key = (ev.id, owner_id)
         if seen_key in seen:
             continue
-        eids = [owner_id] if owner_id else []
+        eids: list[str] = [owner_id] if owner_id else []
         if kind == "int_seconds" and val >= 300:
             seen.add(seen_key)
             out.append(

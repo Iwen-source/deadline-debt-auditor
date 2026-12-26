@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
+yaml: Any = None
 try:  # PyYAML 可选
     import yaml  # type: ignore
     HAS_YAML = True
@@ -67,11 +69,11 @@ def _join(prefix: str, seg: str) -> str:
     return prefix + "." + seg
 
 
-def _mapping_entries(node, rel: str, ancestors: frozenset[int]) -> list[tuple[str, object]]:
+def _mapping_entries(node: Any, rel: str, ancestors: frozenset[int]) -> list[tuple[str, Any]]:
     """展开 MappingNode 的显式键与无循环 YAML `<<:` 合并键（显式键覆盖合并键）。"""
-    explicit: list[tuple[str, object]] = []
+    explicit: list[tuple[str, Any]] = []
     explicit_keys: set[str] = set()
-    merge_nodes: list[object] = []
+    merge_nodes: list[Any] = []
     for k, v in node.value:
         if not isinstance(k, yaml.ScalarNode):
             raise LoadError(f"{rel}:{k.start_mark.line + 1}: 配置键必须为标量")
@@ -83,7 +85,7 @@ def _mapping_entries(node, rel: str, ancestors: frozenset[int]) -> list[tuple[st
         explicit_keys.add(k.value)
         explicit.append((str(k.value), v))
 
-    merged: dict[str, object] = {}
+    merged: dict[str, Any] = {}
     for mv in merge_nodes:
         targets = mv.value if isinstance(mv, yaml.SequenceNode) else [mv]
         for target in targets:

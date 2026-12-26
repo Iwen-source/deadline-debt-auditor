@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from .javasrc import JavaFile, ann, literal, split_top, parse_args
 from .model import Evidence, Unresolved
 
+Language: Any = None
+Parser: Any = None
+tree_sitter_java: Any = None
 try:
     from tree_sitter import Language, Parser
     import tree_sitter_java
@@ -22,12 +26,12 @@ def descendants(node):
 class JavaIndex:
     def __init__(self, root, modules, maven):
         self.maven = maven
-        self.files = {}
-        self.types = {}
-        self.asts = {}
-        self.issues = []
+        self.files: dict[str, list[JavaFile]] = {}
+        self.types: dict[str, list[Any]] = {}
+        self.asts: dict[str, Any] = {}
+        self.issues: list[tuple[str, str]] = []
         self.read_errors: dict[str, list[tuple[str, str]]] = {}
-        self.constants = {}
+        self.constants: dict[str, list[Any]] = {}
         parser = Parser(Language(tree_sitter_java.language())) if Parser else None
         for module in modules:
             files = []
@@ -310,7 +314,7 @@ class JavaIndex:
                     svc.node_id,
                 ))
         files = self.files.get(svc.module.rel, [])
-        usage = {}
+        usage: dict[str, list[Evidence]] = {}
         if Parser:
             for jf in files:
                 for member in jf.types():

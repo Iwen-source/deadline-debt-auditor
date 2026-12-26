@@ -172,7 +172,7 @@ class JavaFile:
     def qualified_name(self, member: Member) -> str:
         enclosing = [t for t in self.types() if t is not member and t.body and member.body
                      and t.body[0] < member.body[0] < t.body[1]]
-        enclosing.sort(key=lambda t: t.body[0])
+        enclosing.sort(key=lambda t: t.body[0] if t.body is not None else 0)
         return ".".join(filter(None, [self.package, *(t.name for t in enclosing), member.name]))
 
     def line(self, pos: int) -> int:

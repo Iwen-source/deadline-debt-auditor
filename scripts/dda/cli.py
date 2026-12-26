@@ -7,6 +7,7 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .diff import DiffError, run_diff
@@ -96,6 +97,7 @@ def _write_outputs(out_dir: Path, fmts: set[str], md: str, jdata: dict, stem: st
 
 def _dump_stage(res: ScanResult, stage: str) -> str:
     ctx = res.ctx
+    payload: Any
     if stage == "discover":
         payload = {
             "versions": ctx.versions.to_json(),
@@ -254,19 +256,19 @@ def main(argv: list[str] | None = None) -> int:
                             print(f"  - [{ed.client_name}] {ev.loc}: {ev.raw}")
                 return 0
             if args.edge:
-                matches = [e for e in res.ctx.graph.edges.values() if args.edge in e.id or args.edge == e.client_name]
-                if not matches:
+                edge_matches = [e for e in res.ctx.graph.edges.values() if args.edge in e.id or args.edge == e.client_name]
+                if not edge_matches:
                     print(f"未找到边: {args.edge}", file=sys.stderr)
                     return 3
-                for ed in matches:
-                    print(json.dumps(ed.to_json(), ensure_ascii=False, indent=2))
+                for edge_item in edge_matches:
+                    print(json.dumps(edge_item.to_json(), ensure_ascii=False, indent=2))
                     print("证据明细:")
-                    evs = list(ed.evidence)
-                    for tv in (ed.timeout.connect, ed.timeout.read, ed.timeout.total_per_attempt, ed.timeout.total_deadline):
+                    evs = list(edge_item.evidence)
+                    for tv in (edge_item.timeout.connect, edge_item.timeout.read, edge_item.timeout.total_per_attempt, edge_item.timeout.total_deadline):
                         if tv:
                             evs.extend(tv.evidence)
-                    for r in ed.retries:
-                        evs.extend(r.evidence)
+                    for rp in edge_item.retries:
+                        evs.extend(rp.evidence)
                     for ev in dict.fromkeys(evs):
                         print(f"  - {ev.id} @ {ev.loc}: {ev.raw} ({ev.note})")
                 return 0
