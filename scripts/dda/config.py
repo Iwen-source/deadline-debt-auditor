@@ -12,6 +12,7 @@ DEFAULTS = {
     "exclude": [],
     "profile": None,
     "frontend_mode": "production",
+    "frontend_src_dirs": ["src", "app", "pages", "api", "utils"],
     "extra_config_map": {},
     "frontend_targets": {},
     "env": {},
@@ -85,8 +86,7 @@ def load_config(path: Path | None) -> tuple[dict, list[str]]:
         raise ValueError("项目配置顶层必须是映射")
     for k, v in data.items():
         if k == "thresholds" and isinstance(v, dict):
-            cfg["thresholds"].update({kk: float(vv) if isinstance(vv, str) and re.fullmatch(r"[\d.]+", vv) else vv
-                                      for kk, vv in v.items()})
+            cfg["thresholds"].update(v)
         elif k in cfg:
             cfg[k] = v
         else:
@@ -113,7 +113,7 @@ def _validate(cfg: dict) -> None:
     for key in ("thresholds", "env", "extra_config_map", "frontend_targets", "local_ms", "local_ops", "p99_ms"):
         if not isinstance(cfg[key], dict):
             raise ValueError(f"{key} 必须是映射")
-    for key in ("exclude", "idempotency_markers"):
+    for key in ("exclude", "idempotency_markers", "frontend_src_dirs"):
         if not isinstance(cfg[key], list) or any(not isinstance(v, str) for v in cfg[key]):
             raise ValueError(f"{key} 必须是字符串列表")
     if not isinstance(cfg["suppress"], list) or any(not isinstance(v, dict) for v in cfg["suppress"]):

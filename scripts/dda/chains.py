@@ -51,16 +51,40 @@ def _edge_supports_mc(edge: Edge, mc: str) -> bool:
 
 
 def _path_matches(pattern: str, path: str) -> bool:
-    """匹配常见 Gateway Path 模式，不把单段通配符扩展成任意子路径。"""
+    """匹配常见 Gateway Path 模式（支持含嵌套量词的正则变量如 {id:[0-9]{1,5}}），不把单段通配符扩展成任意子路径。"""
     if pattern.endswith('/**') and path == pattern[:-3]:
         return True
-    chunks = re.split(r"(\*\*|\*|\?|\{[^{}]+\})", pattern)
-    regex = "".join(
-        ".*" if part == "**" else "[^/]*" if part == "*" else "[^/]" if part == "?"
-        else "[^/]+" if part.startswith("{") and part.endswith("}") else re.escape(part)
-        for part in chunks
-    )
-    return re.fullmatch(regex, path) is not None
+    parts: list[str] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        if pattern.startswith("**", i):
+            parts.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        elif pattern[i] == "{":
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if pattern[j] == "{":
+                    depth += 1
+                elif pattern[j] == "}":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                parts.append("[^/]+")
+                i = j
+            else:
+                parts.append(re.escape(pattern[i]))
+                i += 1
+        else:
+            parts.append(re.escape(pattern[i]))
+            i += 1
+    return re.fullmatch("".join(parts), path) is not None
 
 
 def _route_compatible(request: Edge, route: Edge) -> bool:
@@ -90,11 +114,11 @@ def build_chains(
     entries = select_entries(graph, entry_filters)
     route_filter = set(entry_filters or [])
 
-    raw_paths: list[tuple[list[str], list[str], bool, bool, list[str]]] = []
+    raw_paths: list[tuple[list[str], list[str], bool, bool, list[tuple[int, str]]]] = []
     raw_limit = max(1, max_chains * len(METHOD_CLASSES))
     omitted_branches = 0
 
-    def dfs(curr: str, nodes: list[str], edges: list[str], depth: int, path_gaps: list[str]) -> None:
+    def dfs(curr: str, nodes: list[str], edges: list[str], depth: int, path_gaps: list[tuple[int, str]]) -> None:
         nonlocal omitted_branches
         if len(raw_paths) >= raw_limit:
             omitted_branches += 1
@@ -106,9 +130,9 @@ def build_chains(
             if incoming.kind in ("FE_GW", "FE_SVC"):
                 outs = [e for e in outs if _route_compatible(incoming, e)]
                 if not outs:
-                    gaps.append(f"请求 {incoming.request_scope or incoming.client_name} 未能匹配网关路由；未推断后续服务")
+                    gaps.append((len(edges), f"请求 {incoming.request_scope or incoming.client_name} 未能匹配网关路由；未推断后续服务"))
                 elif len(outs) > 1:
-                    gaps.append("请求匹配多个网关路由；尚未证明运行时路由选择顺序，分别保留候选")
+                    gaps.append((len(edges), "请求匹配多个网关路由；尚未证明运行时路由选择顺序，分别保留候选"))
         if route_filter and curr.startswith("gw:"):
             filtered = [e for e in outs if e.client_name in route_filter or e.callee in route_filter or graph.nodes[e.callee].name in route_filter]
             if filtered:
@@ -176,7 +200,7 @@ def build_chains(
                     truncated_cycle=sub_cyc,
                     note=note,
                     truncated_depth=depth_cut and len(sub_edges) == len(edges),
-                    analysis_gaps=gaps if len(sub_edges) == len(edges) else [],
+                    analysis_gaps=[msg for at_len, msg in gaps if at_len <= len(sub_edges)],
                 )
             )
 

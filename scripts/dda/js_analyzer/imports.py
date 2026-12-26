@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
+from ..javasrc import mask as strip_c_comments
 from .syntax import UNKNOWN, Env, Module, child
 
 
@@ -29,7 +31,10 @@ class ImportMixin:
             p = self.app.path / name
             if p.exists() and p.resolve().is_relative_to(self.ctx.root):
                 try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
+                    raw_text = p.read_text(encoding="utf-8")
+                    no_comments, _ = strip_c_comments(raw_text)
+                    cleaned = re.sub(r",(\s*[}\]])", r"\1", no_comments)
+                    data = json.loads(cleaned)
                     base = self.app.path / data.get("compilerOptions", {}).get(
                         "baseUrl", "."
                     )
@@ -100,7 +105,10 @@ class ImportMixin:
                 Path(str(target) + ext)
                 for ext in (".ts", ".js", ".tsx", ".jsx", ".mjs", ".vue")
             ),
-            *(target / ("index" + ext) for ext in (".ts", ".js")),
+            *(
+                target / ("index" + ext)
+                for ext in (".ts", ".js", ".tsx", ".jsx", ".mjs")
+            ),
         ):
             if p.is_file() and p.resolve().is_relative_to(self.ctx.root):
                 if p.suffix not in (
@@ -152,6 +160,8 @@ class ImportMixin:
                             mod.env[mod.text(item.named_children[-1])] = (
                                 imported.exports
                                 if isinstance(imported, Module)
+                                else imported
+                                if isinstance(imported, tuple) and imported[0] == "builtin"
                                 else UNKNOWN
                             )
                         else:

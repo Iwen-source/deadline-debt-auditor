@@ -10,7 +10,7 @@ from ..graph import ScanContext
 from ..interval import Interval
 from ..javasrc import split_top
 from ..loaders import load_env
-from ..model import Evidence, Node, RetryPolicy, SourceKind, Unresolved
+from ..model import Evidence, Node, RetryPolicy, SourceKind, Unresolved, stable_id
 from . import register_extractor
 
 
@@ -34,17 +34,26 @@ def extract_frontend_axios(ctx: ScanContext) -> None:
     totals = {
         "requests": 0,
         "resolved": 0,
+        "inferred": 0,
         "unknown_targets": 0,
         "unknown_strategies": 0,
     }
+    name_counts: dict[str, int] = {}
     for app in ctx.fronts:
+        name_counts[app.name.lower()] = name_counts.get(app.name.lower(), 0) + 1
+    for app in ctx.fronts:
+        fe_nid = (
+            f"fe:{app.name}@{stable_id(app.rel)}"
+            if name_counts[app.name.lower()] > 1
+            else f"fe:{app.name}"
+        )
         ctx.graph.add_node(
-            Node(id=f"fe:{app.name}", kind="FE", name=app.name, module_path=app.rel)
+            Node(id=fe_nid, kind="FE", name=app.name, module_path=app.rel)
         )
         env = _load_app_env(ctx, app, ctx.cfg.get("frontend_mode", "production"))
-        stats = FrontendAnalyzer(ctx, app, env).run()
+        stats = FrontendAnalyzer(ctx, app, env, node_id=fe_nid).run()
         for key, value in stats.items():
-            totals[key] += value
+            totals[key] = totals.get(key, 0) + value
     ctx.frontend_stats = totals
 
 
@@ -113,10 +122,20 @@ def _resolve_js_expr(
 def _parse_axios_retry(
     ctx: ScanContext, call_nc: str, ev: Evidence, consts: dict
 ) -> RetryPolicy:
-    rm = re.search(r"\bretries\s*:\s*([^,}\n]+)", call_nc)
+    args = split_top(call_nc)
+    options_raw = args[1].strip() if len(args) > 1 else ""
+    dynamic_opts = bool(options_raw) and not (options_raw.startswith("{") and options_raw.endswith("}"))
+    top_fields: dict[str, str] = {}
+    if options_raw.startswith("{") and options_raw.endswith("}"):
+        for part in split_top(options_raw[1:-1]):
+            fm = re.match(r"^\s*(['\"]?)([A-Za-z_]\w*)\1\s*:\s*(.*)$", part, re.S)
+            if fm:
+                top_fields[fm.group(2)] = fm.group(3).strip()
+
     evs = [ev]
-    if rm:
-        val, extra = _resolve_js_expr(rm.group(1), consts, {})
+    if "retries" in top_fields:
+        r_expr = top_fields["retries"]
+        val, extra = _resolve_js_expr(r_expr, consts, {})
         evs.extend(ctx.ev(e) for e in extra)
         num = _eval_num_js(val) if val is not None else None
         if num is not None:
@@ -129,10 +148,10 @@ def _parse_axios_retry(
             src = SourceKind.UNKNOWN
             ctx.unresolved.append(
                 Unresolved(
-                    "DYNAMIC_CODE", f"axios-retry retries 非常量: {rm.group(0)}", evs
+                    "DYNAMIC_CODE", f"axios-retry retries 非常量: retries: {r_expr}", evs
                 )
             )
-    elif re.match(r"\s*\w+\s*,\s*[^\s{]", call_nc):
+    elif dynamic_opts:
         att = Interval(1.0, float("inf"), (ev.id,))
         src = SourceKind.UNKNOWN
         ctx.unresolved.append(
@@ -146,12 +165,14 @@ def _parse_axios_retry(
         src = SourceKind.FRAMEWORK_DEFAULT
 
     # retryCondition
-    cm = re.search(r"\bretryCondition\s*:\s*([^,}\n]+)", call_nc)
-    known_condition = cm is None or re.fullmatch(
-        r"(?:axiosRetry\.)?isNetworkOrIdempotentRequestError", cm.group(1).strip()
+    cond_expr = top_fields.get("retryCondition")
+    known_condition = cond_expr is None or bool(
+        re.fullmatch(
+            r"(?:axiosRetry\.)?isNetworkOrIdempotentRequestError", cond_expr.strip()
+        )
     )
     methods = None
-    if not known_condition or re.match(r"\s*\w+\s*,\s*[^\s{]", call_nc):
+    if not known_condition or dynamic_opts:
         conf = "MEDIUM"
         src = SourceKind.UNKNOWN
         att = Interval(1.0, att.hi, att.prov)
@@ -178,18 +199,12 @@ def _parse_axios_retry(
         conf = "HIGH"
 
     # retryDelay
-    args = split_top(call_nc)
-    options = args[1].strip() if len(args) > 1 else "{}"
-    delay_field = next(
-        (p for p in split_top(options[1:-1]) if re.match(r"\s*retryDelay\s*:", p)), ""
-    )
-    dm = re.match(r"\s*retryDelay\s*:\s*(.*)", delay_field, re.S)
+    d_expr = top_fields.get("retryDelay")
     cnt = max(0, int(att.hi if not att.has_inf else 4) - 1)
     backoffs: list[Interval] = []
     exp = False
     jit = False
-    if dm:
-        d_expr = dm.group(1)
+    if d_expr is not None:
         if "exponentialDelay" in d_expr:
             exp = True
             jit = True
@@ -251,8 +266,8 @@ def _parse_axios_retry(
 
     # 4.5.0 内置 delay（含默认 noDelay）还会读取服务端 Retry-After。
     # 静态输入无法限制响应头；显式不读取头的常量回调仍可保持有限上界。
-    reads_retry_after = dm is None or bool(
-        re.search(r"\b(?:exponentialDelay|noDelay)\b", dm.group(1))
+    reads_retry_after = d_expr is None or bool(
+        re.search(r"\b(?:exponentialDelay|noDelay)\b", d_expr)
     )
     if reads_retry_after and cnt:
         backoffs = [Interval(b.lo, float("inf"), b.prov) for b in backoffs] or [

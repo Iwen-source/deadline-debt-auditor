@@ -1,6 +1,7 @@
 """前端请求超时提取、目标路由绑定、调用边记录与执行入口。"""
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from urllib.parse import urlparse
 
@@ -36,8 +37,8 @@ class BindingMixin:
         self.gap(None, None, "DYNAMIC_CODE", "请求 timeout 无法静态求值")
         return TimeValue(Interval.unknown(), SourceKind.UNKNOWN, [ev])
 
-    def bind(self, url, ev):
-        self.binding_evidence = [ev]
+    def bind(self, url, ev, method: str | None = None):
+        binding_evidence = [ev]
         mappings = self.ctx.cfg.get("frontend_targets", {})
         key = self.app.rel if self.app.rel in mappings else self.app.name
         rules = mappings.get(key, {})
@@ -71,12 +72,13 @@ class BindingMixin:
                             "用户显式提供的部署目标映射",
                         )
                     )
-                    self.binding_evidence.append(evidence)
+                    binding_evidence.append(evidence)
                     svc = services[0]
                     return (
                         svc.node_id,
                         "FE_GW" if svc.is_gateway else "FE_SVC",
                         "RESOLVED",
+                        binding_evidence,
                     )
                 self.gap(
                     None,
@@ -97,11 +99,11 @@ class BindingMixin:
             ]
         if len(candidates) == 1:
             svc = candidates[0]
-            return svc.node_id, "FE_GW" if svc.is_gateway else "FE_SVC", "RESOLVED"
+            return svc.node_id, "FE_GW" if svc.is_gateway else "FE_SVC", "RESOLVED", binding_evidence
         if len(candidates) > 1:
             status = "AMBIGUOUS"
         # 相对路径（如 /api/v1/auth-service/login）在未配置 frontend_targets 时，
-        # 尝试匹配仓内 Spring Cloud Gateway 路由表中的具体 Path 谓词（不匹配过宽的 /** 根通配）。
+        # 尝试匹配仓内 Spring Cloud Gateway 路由表中的具体 Path/Method 谓词（不匹配过宽的 /** 根通配）。
         if (
             status == "UNKNOWN"
             and isinstance(url, str)
@@ -109,12 +111,12 @@ class BindingMixin:
             and not (parsed and parsed.hostname)
         ):
             clean_path = url.split("?", 1)[0].split("#", 1)[0]
-            gw_hits = self._match_gateway_routes(clean_path)
+            gw_hits = self._match_gateway_routes(clean_path, method=method)
             if len(gw_hits) == 1:
                 gw_nid, route_ev = next(iter(gw_hits.items()))
                 if route_ev is not None:
-                    self.binding_evidence.append(route_ev)
-                return gw_nid, "FE_GW", "INFERRED"
+                    binding_evidence.append(route_ev)
+                return gw_nid, "FE_GW", "INFERRED", binding_evidence
             if len(gw_hits) > 1:
                 status = "AMBIGUOUS"
         origin = (
@@ -158,17 +160,20 @@ class BindingMixin:
                 nid,
             )
         )
-        return nid, "FE_SVC", status
+        return nid, "FE_SVC", status, binding_evidence
 
-    def _match_gateway_routes(self, clean_path: str) -> dict[str, Evidence | None]:
-        """按仓内 Gateway 路由表的具体 Path 谓词匹配相对路径；拒绝 /** 或 / 根通配。"""
+    def _match_gateway_routes(self, clean_path: str, method: str | None = None) -> dict[str, Evidence | None]:
+        """按仓内 Gateway 路由表的具体 Path/Method 谓词匹配相对路径；拒绝 /** 或 / 根通配。"""
         from ..chains import _path_matches
 
+        req_method = method.upper() if isinstance(method, str) and method else None
         matched: dict[str, Evidence | None] = {}
         for edge in self.ctx.graph.edges.values():
             if edge.kind != "GW_SVC":
                 continue
             for ep in edge.endpoints:
+                if req_method and ep.method and req_method != ep.method.upper():
+                    continue
                 pattern = (ep.path or "").strip()
                 if not pattern or pattern in ("/", "/*", "/**"):
                     continue
@@ -243,11 +248,17 @@ class BindingMixin:
             else url if isinstance(url, str) else "UNKNOWN"
         )
         method = method.upper() if isinstance(method, str) else None
+        if (
+            "timeout" in config
+            and "timeout" in inst.config
+            and config["timeout"] != inst.config["timeout"]
+            and ev not in self.ctx.frontend_overrides
+        ):
+            self.ctx.frontend_overrides.append(ev)
         tv = self.timeout(merged.get("timeout", 0), ev)
         invocation_evidence = [evidence for evidence in self.call_evidence if evidence]
         tv.evidence = list(dict.fromkeys([*tv.evidence, *invocation_evidence]))
-        target, kind, status = self.bind(full, ev)
-        retries = [*inst.retries, *self.policies]
+        target, kind, status, binding_evidence = self.bind(full, ev, method=method)
         deadline = (
             tv
             if inst.reset is False
@@ -257,6 +268,17 @@ class BindingMixin:
                 else None
             )
         )
+        # 当存在外层循环/回调重试包裹 axios-retry 时，将共享预算下沉到 axios-retry 策略层，避免错误截断外层循环重试。
+        if deadline is not None and self.policies and any(r.mechanism == "axios-retry" for r in inst.retries):
+            inst_retries = [
+                replace(r, shared_deadline=deadline) if r.mechanism == "axios-retry" else r
+                for r in inst.retries
+            ]
+            edge_deadline = None
+        else:
+            inst_retries = list(inst.retries)
+            edge_deadline = deadline
+        retries = [*inst_retries, *self.policies]
         context = ">".join([*self.call_scopes, self.source_identity(mod, node)])
         scope = f'{context}:{method or "ANY"}:{path}'
         key = (
@@ -275,14 +297,14 @@ class BindingMixin:
         if proxy_gap:
             gaps.append(proxy_gap)
         edge = Edge(
-            "fe:" + self.app.name + "->" + target + ":" + stable_id(scope),
-            "fe:" + self.app.name,
+            self.node_id + "->" + target + ":" + stable_id(scope),
+            self.node_id,
             target,
             kind,
             inst.name,
             endpoints=[Endpoint(method, path, ev)],
             timeout=TimeoutPolicy(
-                total_per_attempt=tv, total_deadline=deadline, label="timeout"
+                total_per_attempt=tv, total_deadline=edge_deadline, label="timeout"
             ),
             retries=list(retries),
             evidence=list(
@@ -295,7 +317,7 @@ class BindingMixin:
                 )
             ),
             binding_status=status,
-            binding_evidence=self.binding_evidence,
+            binding_evidence=binding_evidence,
             request_scope=scope,
             analysis_gaps=gaps,
             retry_status=(
@@ -333,8 +355,11 @@ class BindingMixin:
             "resolved": sum(
                 e.binding_status == "RESOLVED" for e in self.records.values()
             ),
+            "inferred": sum(
+                e.binding_status == "INFERRED" for e in self.records.values()
+            ),
             "unknown_targets": sum(
-                e.binding_status != "RESOLVED" for e in self.records.values()
+                e.binding_status in ("UNKNOWN", "AMBIGUOUS") for e in self.records.values()
             ),
             "unknown_strategies": sum(
                 bool(e.retry_status == "UNKNOWN" or e.analysis_gaps)

@@ -108,6 +108,7 @@ class RetryMixin:
                     "LOW",
                     SourceKind.UNKNOWN,
                     [ev],
+                    order=15,
                     conditions=["拦截器重新发出请求，终止和错误条件需核对"],
                 )
             )
@@ -159,6 +160,7 @@ class RetryMixin:
             "HIGH" if attempts else "LOW",
             SourceKind.CODE_LITERAL if attempts else SourceKind.UNKNOWN,
             [ev],
+            order=5,
             conditions=conditions,
         )
 
@@ -177,7 +179,12 @@ class RetryMixin:
                     child(param, "left") or child(param, "pattern") or param
                 )
                 local[key] = self.value(args[i], env, mod) if i < len(args) else UNKNOWN
-            nodes = list(descendants(child(target.node, "body")))
+            body = child(target.node, "body")
+            if body is not None:
+                for stmt in body.named_children:
+                    if stmt.type in ("lexical_declaration", "variable_declaration"):
+                        self.statement(stmt, local, owner)
+            nodes = list(descendants(body)) if body is not None else []
         bounds = []
         for node in nodes:
             if node.type != "call_expression":
@@ -268,16 +275,19 @@ class RetryMixin:
         if condition and condition.type == "binary_expression":
             left, right = child(condition, "left"), child(condition, "right")
             start, limit = self.value(left, env, mod), self.value(right, env, mod)
-            op = mod.text(condition.children[1])
+            op_node = condition.child_by_field_name("operator")
+            op = mod.text(op_node) if op_node else mod.text(condition.children[1])
             update = child(n, "increment")
             same_counter = update and mod.text(
                 child(update, "argument") or child(update, "left")
             ) == mod.text(left)
+            upd_op = update.child_by_field_name("operator") if update else None
+            upd_op_text = mod.text(upd_op) if upd_op else (mod.text(update.children[1]) if update and len(update.children) > 1 else "")
             unit_increment = update and (
                 ("++" in mod.text(update))
                 or (
                     update.type == "augmented_assignment_expression"
-                    and mod.text(update.children[1]) == "+="
+                    and upd_op_text == "+="
                     and self.value(child(update, "right"), env, mod) == 1
                 )
             )

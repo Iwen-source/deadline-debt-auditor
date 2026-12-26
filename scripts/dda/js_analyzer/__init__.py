@@ -29,9 +29,10 @@ class FrontendAnalyzer(
     TrackerMixin,
     BindingMixin,
 ):
-    def __init__(self, ctx, app, env_values):
+    def __init__(self, ctx, app, env_values, node_id: str | None = None):
         self.parsers = create_parsers()
         self.ctx, self.app, self.env_values = ctx, app, env_values
+        self.node_id = node_id or f"fe:{app.name}"
         self.modules = {}
         self.instances = []
         self.functions = []
@@ -47,6 +48,7 @@ class FrontendAnalyzer(
         self.request_count = 0
         self.steps = 0
         self.default_instances = {}
+        self.global_axios_instance = None
         self.aliases = self._aliases()
         self.proxy_rules = self._proxy_rules()
 

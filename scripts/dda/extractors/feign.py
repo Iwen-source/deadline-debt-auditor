@@ -30,6 +30,9 @@ TIMEUNIT_MS = {
 }
 
 
+_NEVER_RETRY = object()
+
+
 @register_extractor("feign")
 def extract_feign(ctx: ScanContext) -> None:
     markers = [m.lower() for m in ctx.cfg.get("idempotency_markers", [])]
@@ -51,6 +54,12 @@ def extract_feign(ctx: ScanContext) -> None:
             url_expr = fa.args.get("url")
             raw_url = argument(url_expr)
             base_path = argument(fa.args.get("path")) or ""
+            cls_rm = ann(t, "RequestMapping")
+            if cls_rm is not None:
+                cls_rm_expr = cls_rm.args.get("value") or cls_rm.args.get("path")
+                cls_rm_path = argument(cls_rm_expr) or ""
+                if cls_rm_path:
+                    base_path = "/" + "/".join(p.strip("/") for p in (base_path, cls_rm_path) if p.strip("/"))
 
             if name_expr and raw_name is None:
                 binding = "UNKNOWN"
@@ -73,18 +82,28 @@ def extract_feign(ctx: ScanContext) -> None:
             cfg_classes = _parse_class_refs(fa.args.get("configuration", ""))
             bean_opt = None
             bean_ret = None
+            has_client_ret = False
             for cn in cfg_classes:
                 resolved = ctx.java_index.resolve(jf, cn, visible)
                 if resolved in bean_configs:
                     bean_opt = bean_opt or bean_configs[resolved].get("options")
-                    bean_ret = bean_ret or bean_configs[resolved].get("retryer")
+                    if not has_client_ret and "retryer" in bean_configs[resolved]:
+                        bean_ret = bean_configs[resolved]["retryer"]
+                        has_client_ret = True
                 elif resolved is None:
                     binding = "UNKNOWN"
                     gaps = [*gaps, f"无法唯一解析Feign配置类 {cn}"]
             if global_beans:
                 bean_opt = bean_opt or global_beans.get("options")
-                bean_ret = bean_ret or global_beans.get("retryer")
-            priority = svc.props.get("spring.cloud.openfeign.client.default-to-properties")
+                if not has_client_ret and "retryer" in global_beans:
+                    bean_ret = global_beans["retryer"]
+            if bean_ret is _NEVER_RETRY:
+                bean_ret = None
+            priority_hit = svc.props.first(
+                "spring.cloud.openfeign.client.default-to-properties",
+                "feign.client.default-to-properties",
+            )
+            priority = priority_hit[1] if priority_hit else None
             if priority is not None and priority.value.lower() == "false":
                 binding = "UNKNOWN"
                 gaps = [*gaps, "Feign default-to-properties=false 的Bean优先级尚未建模"]
@@ -187,19 +206,19 @@ def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str
         if m.kind != "method":
             continue
         method_idem_evs: list[Evidence] = []
-        http_method = None
+        http_methods: list[str | None] = []
         sub_path = ""
         ev = None
         for a in m.annotations:
             if a.name in MAPPING_METHODS:
-                http_method = MAPPING_METHODS[a.name]
+                http_methods = [MAPPING_METHODS[a.name]]
                 sub_path = literal(a.args.get("value") or a.args.get("path") or '""') or ""
                 ev = ctx.ev(Evidence(jf.rel, a.line, f"{t.name}.{m.name}", a.raw))
             elif a.name == "RequestMapping":
                 sub_path = literal(a.args.get("value") or a.args.get("path") or '""') or ""
                 rm = a.args.get("method", "")
-                mm = re.search(r"(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)", rm)
-                http_method = mm.group(1) if mm else None
+                found_ms = list(dict.fromkeys(re.findall(r"\b(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b", rm)))
+                http_methods = found_ms if found_ms else [None]
                 ev = ctx.ev(Evidence(jf.rel, a.line, f"{t.name}.{m.name}", a.raw))
             if any(mk in a.name.lower() for mk in markers):
                 method_idem_evs.append(ctx.ev(Evidence(jf.rel, a.line, f"@{a.name}", a.raw, "候选幂等注解；服务端去重待核实")))
@@ -210,9 +229,10 @@ def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str
                 method_idem_evs.append(ctx.ev(Evidence(jf.rel, m.line, f"{t.name}.{m.name}", m.params.strip(), f"参数含候选幂等标记 {mk}；服务端去重待核实")))
                 break
 
-        if ev is not None or http_method is not None:
+        if ev is not None or http_methods:
             full_path = ("/" + "/".join(p.strip("/") for p in (base_path, sub_path) if p.strip("/")))
-            eps.append(Endpoint(http_method, full_path, ev, idempotency_evidence=method_idem_evs))
+            for hm in (http_methods or [None]):
+                eps.append(Endpoint(hm, full_path, ev, idempotency_evidence=method_idem_evs))
             idem_evs.extend(method_idem_evs)
     return eps, idem_evs
 
@@ -245,33 +265,40 @@ def _scan_config_beans(ctx: ScanContext, svc: Service) -> tuple[dict[str, dict],
         for t in jf.types():
             is_global = ann(t, "Configuration") is not None
             info: dict = {}
-            body_nc = jf.body_text(t, "nc")
-            body_ns = jf.body_text(t, "ns")
-            base_off = t.body[0] if t.body else 0
-
-            # Request.Options
-            for m in re.finditer(r"\bnew\s+Request\.Options\s*\(", body_ns):
-                p_open = m.end() - 1
-                p_close = match(body_ns, p_open)
-                if p_close < 0:
+            for member in t.members:
+                if member.kind != "method" or ann(member, "Bean") is None:
                     continue
-                args = split_top(body_nc[p_open + 1: p_close])
-                line = jf.line(base_off + m.start())
-                ev = ctx.ev(Evidence(jf.rel, line, f"{t.name}:Request.Options", body_nc[m.start(): p_close + 1]))
-                opt = _parse_options_args(ctx, args, ev)
-                if opt:
-                    info["options"] = opt
+                body_nc = jf.body_text(member, "nc")
+                body_ns = jf.body_text(member, "ns")
+                base_off = member.body[0] if member.body else 0
 
-            # Retryer.Default / NEVER_RETRY
-            for m in re.finditer(r"\bnew\s+Retryer\.Default\s*\(", body_ns):
-                p_open = m.end() - 1
-                p_close = match(body_ns, p_open)
-                if p_close < 0:
-                    continue
-                args = split_top(body_nc[p_open + 1: p_close])
-                line = jf.line(base_off + m.start())
-                ev = ctx.ev(Evidence(jf.rel, line, f"{t.name}:Retryer.Default", body_nc[m.start(): p_close + 1]))
-                info["retryer"] = _parse_retryer_args(ctx, args, ev)
+                # Request.Options
+                for m in re.finditer(r"\bnew\s+Request\.Options\s*\(", body_ns):
+                    p_open = m.end() - 1
+                    p_close = match(body_ns, p_open)
+                    if p_close < 0:
+                        continue
+                    args = split_top(body_nc[p_open + 1: p_close])
+                    line = jf.line(base_off + m.start())
+                    ev = ctx.ev(Evidence(jf.rel, line, f"{t.name}:Request.Options", body_nc[m.start(): p_close + 1]))
+                    opt = _parse_options_args(ctx, args, ev)
+                    if opt:
+                        info["options"] = opt
+
+                # Retryer.Default
+                for m in re.finditer(r"\bnew\s+Retryer\.Default\s*\(", body_ns):
+                    p_open = m.end() - 1
+                    p_close = match(body_ns, p_open)
+                    if p_close < 0:
+                        continue
+                    args = split_top(body_nc[p_open + 1: p_close])
+                    line = jf.line(base_off + m.start())
+                    ev = ctx.ev(Evidence(jf.rel, line, f"{t.name}:Retryer.Default", body_nc[m.start(): p_close + 1]))
+                    info["retryer"] = _parse_retryer_args(ctx, args, ev)
+
+                # Retryer.NEVER_RETRY（显式禁用重试，可覆盖全局 Retryer.Default）
+                if "retryer" not in info and re.search(r"\bRetryer\.NEVER_RETRY\b", body_ns):
+                    info["retryer"] = _NEVER_RETRY
 
             if info:
                 by_class[jf.qualified_name(t)] = info

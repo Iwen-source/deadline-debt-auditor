@@ -239,12 +239,22 @@ def _compare_results(
         if k not in head_f and head_status == "complete":
             resolved_f.append(bf)
 
-    # 按路径签名（节点名序列 + method_class）对齐链路指标
+    # 按稳定业务路径签名（节点名序列 + method_class + 边业务标识）对齐链路指标，不依赖易变 edge.id 序号后缀
     def sig(res: ScanResult, cid: str) -> tuple:
         ch = next(c for c in res.chains if c.id == cid)
-        return (tuple(res.ctx.graph.nodes[n].name for n in ch.nodes), ch.method_class,
-                tuple((res.ctx.graph.edges[e].kind, res.ctx.graph.edges[e].client_name,
-                       res.ctx.graph.edges[e].id) for e in ch.edges))
+        return (
+            tuple(res.ctx.graph.nodes[n].name for n in ch.nodes),
+            ch.method_class,
+            tuple(
+                (
+                    res.ctx.graph.edges[e].kind,
+                    res.ctx.graph.edges[e].client_name,
+                    res.ctx.graph.edges[e].request_scope,
+                    tuple(ep.label for ep in res.ctx.graph.edges[e].endpoints),
+                )
+                for e in ch.edges
+            ),
+        )
 
     base_m = {sig(base, c.id): base.metrics_map[c.id] for c in base.chains}
     base_chains = {sig(base, c.id): c for c in base.chains}
@@ -261,32 +271,68 @@ def _compare_results(
         base_gaps = chain_analysis_gaps(base.ctx, base_chains[s_key]) if s_key in base_chains else []
         if set(head_gaps) - set(base_gaps):
             analysis_regressions.append({"chain_id": hc.id, "path": path_s, "analysis_gaps": head_gaps})
-        if slo_ms is not None and (hm.user_worst.has_inf or hm.user_worst.hi > slo_ms):
-            if bm is None or (not bm.user_worst.has_inf and bm.user_worst.hi <= slo_ms) or hm.user_worst.hi > bm.user_worst.hi:
-                if not head_gaps and not base_gaps and hm.user_worst.lo > slo_ms:
+        hm_wall = hm.user_worst_wall if hm.user_worst_wall is not None else hm.user_worst
+        bm_wall = (bm.user_worst_wall if bm.user_worst_wall is not None else bm.user_worst) if bm is not None else None
+        if slo_ms is not None:
+            aligned_worsened = (hm.user_worst.has_inf or hm.user_worst.hi > slo_ms) and (
+                bm is None
+                or (not bm.user_worst.has_inf and bm.user_worst.hi <= slo_ms)
+                or hm.user_worst.hi > bm.user_worst.hi
+                or hm.user_worst.lo > bm.user_worst.lo
+            )
+            wall_worsened = (hm_wall.has_inf or hm_wall.hi > slo_ms) and (
+                bm_wall is None
+                or (not bm_wall.has_inf and bm_wall.hi <= slo_ms)
+                or hm_wall.hi > bm_wall.hi
+                or hm_wall.lo > bm_wall.lo
+            )
+            if aligned_worsened or wall_worsened:
+                definite_aligned = aligned_worsened and hm.user_worst.lo > slo_ms
+                definite_wall = wall_worsened and hm_wall.lo > slo_ms
+                if not head_gaps and not base_gaps and (definite_aligned or definite_wall):
                     slo_breached = True
                 else:
-                    possible_slo_breaches.append({"chain_id": hc.id, "path": path_s,
-                                                  "user_worst": hm.user_worst.to_json(),
-                                                  "analysis_gaps": head_gaps})
+                    possible_slo_breaches.append({
+                        "chain_id": hc.id,
+                        "path": path_s,
+                        "user_worst": hm.user_worst.to_json(),
+                        "user_worst_wall": hm_wall.to_json(),
+                        "analysis_gaps": head_gaps,
+                    })
         if bm is None:
             deltas.append({
                 "path": path_s, "method_class": s_key[1], "status": "NEW_CHAIN",
                 "user_worst": f"N/A -> {hm.user_worst.fmt()}",
+                "user_worst_wall": f"N/A -> {hm_wall.fmt()}",
                 "amplification": f"N/A -> {hm.amplification.fmt('x')}",
                 "max_zombie": f"N/A -> {hm.max_zombie.fmt()}",
             })
         elif (
             bm.user_worst.to_json() != hm.user_worst.to_json()
+            or (bm_wall is not None and bm_wall.to_json() != hm_wall.to_json())
             or bm.amplification.to_json() != hm.amplification.to_json()
             or bm.max_zombie.to_json() != hm.max_zombie.to_json()
         ):
             deltas.append({
                 "path": path_s, "method_class": s_key[1], "status": "CHANGED",
                 "user_worst": f"{bm.user_worst.fmt()} -> {hm.user_worst.fmt()}",
+                "user_worst_wall": f"{bm_wall.fmt()} -> {hm_wall.fmt()}",
                 "amplification": f"{bm.amplification.fmt('x')} -> {hm.amplification.fmt('x')}",
                 "max_zombie": f"{bm.max_zombie.fmt()} -> {hm.max_zombie.fmt()}",
             })
+
+    for s_key in sorted(set(base_m) - set(head_m)):
+        bm = base_m[s_key]
+        bm_wall = bm.user_worst_wall if bm.user_worst_wall is not None else bm.user_worst
+        deltas.append({
+            "path": " -> ".join(s_key[0]),
+            "method_class": s_key[1],
+            "status": "REMOVED_CHAIN",
+            "user_worst": f"{bm.user_worst.fmt()} -> N/A",
+            "user_worst_wall": f"{bm_wall.fmt()} -> N/A",
+            "amplification": f"{bm.amplification.fmt('x')} -> N/A",
+            "max_zombie": f"{bm.max_zombie.fmt()} -> N/A",
+        })
 
     # 退出码：新增/恶化的 finding 达到 fail_on，或违反 --slo -> 2；新增 MED 警告 -> 1；否则 0
     gated = new_f + [hf for _, hf in worsened_f]
@@ -366,11 +412,11 @@ def _compare_results(
     if deltas:
         lines.append("## 1. 链路指标变化")
         lines.append("")
-        lines.append("| 路径 | 方法类 | 状态 | 用户感知最坏 | 重试放大 | 最大僵尸时长 |")
-        lines.append("|---|---|---|---|---|---|")
+        lines.append("| 路径 | 方法类 | 状态 | 用户感知最坏 | 墙钟上界 | 重试放大 | 最大僵尸时长 |")
+        lines.append("|---|---|---|---|---|---|---|")
         for d in deltas:
             lines.append(
-                f"| {d['path']} | `{d['method_class']}` | {d['status']} | {d['user_worst']} | {d['amplification']} | {d['max_zombie']} |"
+                f"| {d['path']} | `{d['method_class']}` | {d['status']} | {d['user_worst']} | {d['user_worst_wall']} | {d['amplification']} | {d['max_zombie']} |"
             )
         lines.append("")
     if new_f or worsened_f:

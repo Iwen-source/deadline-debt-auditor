@@ -23,6 +23,8 @@ def edge_analysis_gaps(edge: Edge, *, dimensions: frozenset[str] = ALL_DIMENSION
             gaps.append(f"{edge.id}: {policy.mechanism} 重试次数或作用域未知")
         if "backoff" in dimensions and any(delay.has_inf for delay in policy.backoff_ms):
             gaps.append(f"{edge.id}: {policy.mechanism} 退避上界未知")
+        if "timeout" in dimensions and policy.shared_deadline and policy.shared_deadline.source == SourceKind.UNKNOWN:
+            gaps.append(f"{edge.id}: {policy.mechanism} 共享预算尚未确定")
     timeout = edge.timeout
     values = [timeout.connect, timeout.read, timeout.total_deadline]
     if timeout.effective:

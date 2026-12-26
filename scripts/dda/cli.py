@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .diff import DiffError, run_diff
+from .interval import INF, Interval
 from .model import stable_id
 from .pipeline import ScanResult, discover_all_profiles, run_scan
 from .report import build_json_report, render_json, render_markdown
@@ -21,7 +22,7 @@ def _default_out_dir(repo: Path, cmd: str) -> Path:
     return Path(tempfile.gettempdir()) / "deadline-debt-auditor" / f"{repo.name}-{tag}" / cmd
 
 
-def _add_common_scan_args(p: argparse.ArgumentParser) -> None:
+def _add_common_scan_args(p: argparse.ArgumentParser, *, include_dump_stage: bool = True) -> None:
     p.add_argument("repo", help="目标仓库根目录")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--profile", help="指定 Spring profile（逗号分隔）")
@@ -35,12 +36,25 @@ def _add_common_scan_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--format", default="md,json", help="输出格式：md,json / md / json")
     p.add_argument("--fail-on", choices=("high", "med", "low", "none"), default="high", help="阻断退出码(2)阈值")
     p.add_argument("--deterministic", action="store_true", help="确定性输出（省略时间戳与绝对路径，供黄金测试对比）")
-    p.add_argument(
-        "--dump-stage",
-        choices=("discover", "resolved", "graph", "chains", "metrics"),
-        default=None,
-        help="输出指定中间阶段 JSON 到 stdout 便于调试",
-    )
+    if include_dump_stage:
+        p.add_argument(
+            "--dump-stage",
+            choices=("discover", "resolved", "graph", "chains", "metrics"),
+            default=None,
+            help="输出指定中间阶段 JSON 到 stdout 便于调试",
+        )
+
+
+def _fmt_profile_interval(iv: Interval, unit: str) -> str:
+    """区分明确无上限 [∞, ∞] 与未知上界 [lo, ∞]。"""
+    if iv.lo == INF:
+        return "无上限"
+    u = f" {unit}" if unit and unit != "x" else unit
+    if iv.hi == INF:
+        lo_s = str(int(iv.lo)) if float(iv.lo).is_integer() else f"{iv.lo:.1f}"
+        return f"≥ {lo_s}{u}（未知上界）"
+    hi_s = str(int(iv.hi)) if float(iv.hi).is_integer() else f"{iv.hi:.1f}"
+    return f"{hi_s}{u}"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -55,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_diff = sub.add_parser("diff", help="与 Git 基线对比受影响链路与新增问题")
     p_diff.add_argument("--version", action="version", version=ver_str)
-    _add_common_scan_args(p_diff)
+    _add_common_scan_args(p_diff, include_dump_stage=False)
     p_diff.add_argument("--base", required=True, help="对比基线 git ref（如 HEAD、main）")
 
     p_exp = sub.add_parser("explain", help="打印单条链或单条边的完整算式推导与证据")
@@ -147,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
             out_dir = Path(args.out) if args.out else _default_out_dir(repo, "scan")
 
             if args.all_profiles:
+                if args.dump_stage:
+                    raise ValueError("--all-profiles 与 --dump-stage 互斥，请指定单个 --profile")
                 profs = discover_all_profiles(repo, cfg_path, extra_paths)
                 comparison: list[dict] = []
                 profile_reports: dict[str, dict] = {}
@@ -165,15 +181,17 @@ def main(argv: list[str] | None = None) -> int:
                         primary = r
                     worst_code = max(worst_code, r.exit_code)
                     act = [f for f in r.findings if not f.suppressed]
-                    max_uw = max((r.metrics_map[c.id].user_worst.hi for c in r.chains), default=0.0)
-                    max_am = max((r.metrics_map[c.id].amplification.hi for c in r.chains), default=1.0)
+                    uw_list = [r.metrics_map[c.id].user_worst for c in r.chains]
+                    am_list = [r.metrics_map[c.id].amplification for c in r.chains]
+                    max_uw_iv = max(uw_list, key=lambda iv: (iv.lo == INF, iv.hi, iv.lo), default=Interval.ZERO)
+                    max_am_iv = max(am_list, key=lambda iv: (iv.lo == INF, iv.hi, iv.lo), default=Interval.ONE)
                     comparison.append({
                         "profile": pf,
                         "high": sum(1 for f in act if f.severity == "HIGH"),
                         "med": sum(1 for f in act if f.severity == "MED"),
                         "low": sum(1 for f in act if f.severity == "LOW"),
-                        "max_user_worst": "无上限" if max_uw == float("inf") else f"{int(max_uw)} ms",
-                        "max_amp": "无上限" if max_am == float("inf") else f"{int(max_am)}x",
+                        "max_user_worst": _fmt_profile_interval(max_uw_iv, "ms"),
+                        "max_amp": _fmt_profile_interval(max_am_iv, "x"),
                         "exit_code": r.exit_code,
                     })
                 assert primary is not None

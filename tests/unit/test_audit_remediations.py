@@ -441,3 +441,648 @@ def test_p0_4_diff_rejects_option_injection_and_negative_timeouts(work_tmp):
     gw_edge = next(e for e in res.ctx.graph.edges.values() if e.kind == "GW_SVC")
     assert gw_edge.timeout.read.source == SourceKind.UNBOUNDED
     assert any(f.rule == "UNBOUNDED_WAIT" and f.severity == "HIGH" and f.certainty == "DEFINITE" for f in res.findings)
+
+
+# ==================== P1-1: Resilience4j 抖动、上限、接口/record 与 ASYNC_RETURNS ====================
+def test_p1_1_resilience4j_jitter_maxw_async_and_interface_annotations(work_tmp):
+    repo = work_tmp / "r4j-p1"
+    _write(
+        repo,
+        "order/src/main/resources/application.yml",
+        """spring:
+  application: {name: order}
+  cloud:
+    openfeign:
+      client:
+        config:
+          default: {connect-timeout: 100, read-timeout: 500}
+resilience4j:
+  retry:
+    instances:
+      prod:
+        max-attempts: 3
+        wait-duration: 500ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        exponential-max-wait-duration: 1000ms
+        enable-randomized-wait: true
+        randomized-wait-factor: 0.5
+      badMult:
+        max-attempts: 3
+        wait-duration: 100ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: NaN
+  timelimiter:
+    instances:
+      tl1: {timeout-duration: 300ms}
+""",
+    )
+    _write(
+        repo,
+        "order/src/main/java/demo/App.java",
+        """package demo;
+import io.github.resilience4j.retry.annotation.Retry;
+import io.github.resilience4j.timelimiter.annotation.TimeLimiter;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.stereotype.Service;
+import org.springframework.web.bind.annotation.GetMapping;
+
+class FutureOrderDto {}
+
+@FeignClient(name = "prod")
+interface ProdClient {
+    @Retry(name = "prod")
+    @GetMapping("/iface")
+    String ifaceCall();
+
+    @GetMapping("/sync")
+    FutureOrderDto syncDto();
+
+    @GetMapping("/bare")
+    Future<String> bareFuture();
+
+    @GetMapping("/async")
+    CompletableFuture<String> asyncOk();
+}
+
+@Service
+record OrderRec(ProdClient client) {
+    @TimeLimiter(name = "tl1")
+    public FutureOrderDto callSyncDto() { return client.syncDto(); }
+
+    @TimeLimiter(name = "tl1")
+    public Future<String> callBareFuture() { return client.bareFuture(); }
+
+    @TimeLimiter(name = "tl1")
+    public CompletableFuture<String> callAsyncOk() { return client.asyncOk(); }
+}
+""",
+    )
+    _write(repo, "prod/src/main/resources/application.yml", "spring:\n  application: {name: prod}\n")
+    res = run_scan(repo, deterministic=True)
+
+    # 1. 接口级 @Retry 挂载成功，抖动区间 [250, 750] 与 maxWaitDuration 裁剪 [500, 1000]
+    iface_edge = next(e for e in res.ctx.graph.edges.values() if "ProdClient.ifaceCall" in e.id)
+    rp = iface_edge.retries[0]
+    assert len(rp.backoff_ms) == 2
+    assert (rp.backoff_ms[0].lo, rp.backoff_ms[0].hi) == (250.0, 750.0)
+    assert (rp.backoff_ms[1].lo, rp.backoff_ms[1].hi) == (500.0, 1000.0)
+
+    # 2. FutureOrderDto 与裸 Future 触发 INEFFECTIVE_TIMELIMITER；CompletableFuture 生效不误报
+    ineff = [f for f in res.findings if f.rule == "INEFFECTIVE_TIMELIMITER"]
+    ineff_msgs = " | ".join(f.message for f in ineff)
+    assert "callSyncDto" in ineff_msgs
+    assert "callBareFuture" in ineff_msgs
+    assert "callAsyncOk" not in ineff_msgs
+
+    # 3. NaN 倍率被拦截并附带 svc:order impact
+    assert any(u.kind == "DYNAMIC_CODE" and "NaN" in u.message and u.impact == "svc:order" for u in res.ctx.unresolved)
+
+
+# ==================== P1-2: diff 墙钟上界、lo 恶化与 REMOVED_CHAIN ====================
+def test_p1_2_diff_tracks_user_worst_wall_lo_worsening_and_removed_chain(work_tmp):
+    repo = work_tmp / "diff-wall"
+    _write(
+        repo,
+        "gw/src/main/resources/application.yml",
+        """spring:
+  application: {name: gw}
+  cloud:
+    gateway:
+      httpclient: {connect-timeout: 500, response-timeout: 2s}
+      routes:
+        - id: r1
+          uri: lb://order
+          predicates: [Path=/api/orders/**]
+        - id: r2
+          uri: lb://other
+          predicates: [Path=/api/other/**]
+""",
+    )
+    _write(repo, "order/src/main/resources/application.yml", "spring:\n  application: {name: order}\n")
+    _write(repo, "other/src/main/resources/application.yml", "spring:\n  application: {name: other}\n")
+    for cmd in (["init"], ["config", "user.email", "t@e.com"], ["config", "user.name", "t"], ["add", "."], ["commit", "-m", "base"]):
+        subprocess.run(["git", "-C", str(repo), *cmd], check=True, capture_output=True)
+
+    # 修改 connect-timeout 500 -> 25000 且删除 r2 路由
+    _write(
+        repo,
+        "gw/src/main/resources/application.yml",
+        """spring:
+  application: {name: gw}
+  cloud:
+    gateway:
+      httpclient: {connect-timeout: 25000, response-timeout: 2s}
+      routes:
+        - id: r1
+          uri: lb://order
+          predicates: [Path=/api/orders/**]
+""",
+    )
+    data, md, code = run_diff(repo, "HEAD", slo_ms=3000, deterministic=True)
+    assert code == 2
+    assert data["slo_breached"] is True
+    assert any(d["status"] == "CHANGED" and "2500 ms -> 27000 ms" in d["user_worst_wall"] for d in data["chain_deltas"])
+    assert any(d["status"] == "REMOVED_CHAIN" and "other" in d["path"] for d in data["chain_deltas"])
+    assert "墙钟上界" in md
+
+    # 单元验证 lo 恶化：[2000, 5000] -> [5000, 5000] (slo=3000) 触发 slo_breached=True
+    from dda.diff import _compare_results
+    from dda.model import ChainMetrics
+    from dda.pipeline import ScanResult
+
+    g = Graph()
+    g.add_node(Node("gw:g", "GW", "g"))
+    g.add_node(Node("svc:a", "SVC", "a"))
+    g.add_edge(Edge("e1", "gw:g", "svc:a", "GW_SVC", "r1",
+                    timeout=TimeoutPolicy(connect=TimeValue(Interval.exact(100), SourceKind.EXPLICIT),
+                                          read=TimeValue(Interval.exact(5000), SourceKind.EXPLICIT))))
+    ch = Chain("c1", "gw:g", ["gw:g", "svc:a"], ["e1"], IDEMPOTENT)
+    ctx_b, ctx_h = _mk_ctx(g), _mk_ctx(g)
+    cm_b = ChainMetrics("c1", Interval(2000, 5000), Interval.ONE, [], Interval.ZERO, 1.0, [], user_worst_wall=Interval(2000, 5000))
+    cm_h = ChainMetrics("c1", Interval(5000, 5000), Interval.ONE, [], Interval.ZERO, 1.0, [], user_worst_wall=Interval(5000, 5000))
+    sr_b = ScanResult(ctx_b, "default", [ch], {"c1": cm_b}, [], None, 0, 0, {}, "")
+    sr_h = ScanResult(ctx_h, "default", [ch], {"c1": cm_h}, [], None, 0, 0, {}, "")
+    d_lo, _, code_lo = _compare_results("HEAD", "0" * 40, [], sr_b, sr_h, slo_ms=3000, fail_on="high")
+    assert d_lo["slo_breached"] is True
+    assert code_lo == 2
+
+
+# ==================== P1-3: chains 截断保留上游缺口与嵌套正则路径 ====================
+def test_p1_3_chains_preserve_upstream_gaps_on_truncation_and_nested_regex_path():
+    from dda.chains import _path_matches, build_chains
+    from dda.model import Endpoint
+
+    assert _path_matches("/orders/{id:[0-9]{1,5}}", "/orders/123") is True
+    assert _path_matches("/orders/{id:[0-9]{1,5}}", "/orders/123/extra") is False
+
+    g = Graph()
+    g.add_node(Node("fe:web", "FE", "web"))
+    g.add_node(Node("gw:gw", "GW", "gw"))
+    g.add_node(Node("svc:ord", "SVC", "ord"))
+    g.add_node(Node("svc:prod", "SVC", "prod"))
+    g.add_edge(Edge("e_fe", "fe:web", "gw:gw", "FE_GW", "api", endpoints=[Endpoint("GET", "/api/orders")]))
+    g.add_edge(Edge("e_r1", "gw:gw", "svc:ord", "GW_SVC", "r1", endpoints=[Endpoint(None, "/api/**")]))
+    g.add_edge(Edge("e_r2", "gw:gw", "svc:ord", "GW_SVC", "r2", endpoints=[Endpoint(None, "/api/orders/**")]))
+    g.add_edge(Edge("e_post", "svc:ord", "svc:prod", "FEIGN", "ProdClient", endpoints=[Endpoint("POST", "/items")]))
+
+    chains, _ = build_chains(g)
+    idem_chains = [c for c in chains if c.method_class == IDEMPOTENT]
+    assert idem_chains
+    # IDEMPOTENT 在 ord->prod 处截断，但上游 gw 处的多路由歧义缺口必须保留
+    for c in idem_chains:
+        assert c.edges[-1] in ("e_r1", "e_r2")
+        assert any("多个网关路由" in gap for gap in c.analysis_gaps)
+
+
+# ==================== P1-4: 前端有限解释器 6 项语义与解析修复 ====================
+def test_p1_4_frontend_interpreter_semantics_and_parsing(work_tmp):
+    _write(
+        work_tmp,
+        "api/src/main/resources/application.yml",
+        "spring:\n  application: {name: backend}\nserver: {port: 8899}\n",
+    )
+    _write(
+        work_tmp,
+        "web/package.json",
+        '{"name":"web","dependencies":{"axios":"1","vue":"3"}}',
+    )
+    # 含注释和尾逗号的 JSONC tsconfig.json
+    _write(
+        work_tmp,
+        "web/tsconfig.json",
+        """{
+  // JSONC 注释
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"],
+    },
+  },
+}
+""",
+    )
+    # 跨文件默认 axios.defaults.timeout + 无参 axios.create() + 目录 index.tsx + 命名空间导入
+    _write(
+        work_tmp,
+        "web/src/init.ts",
+        "import * as axios from 'axios';\naxios.defaults.timeout = 4200;\n",
+    )
+    _write(
+        work_tmp,
+        "web/src/lib/index.tsx",
+        "import axios from 'axios';\nexport const bare = axios.create();\nexport const VER = 1;\n",
+    )
+    _write(
+        work_tmp,
+        "web/src/view.vue",
+        """<script lang="tsx">
+import axios from 'axios';
+import { bare, VER } from '@/lib';
+const ok = Math.min();
+const ok2 = Math.max(true, 100);
+if (0) {
+  bare.get('http://localhost:8899/dead');
+}
+export async function run() {
+  try {
+    await axios.get(`http://localhost:8899/api/v${VER}/orders`);
+  } finally {
+    await bare.post('http://localhost:8899/api/audit', {}, { timeout: 1500 });
+  }
+  return <div class="box">ok</div>;
+}
+</script>
+""",
+    )
+    res = run_scan(work_tmp, deterministic=True)
+    assert not any(u.kind == "IMPORT_CONFIG" for u in res.ctx.unresolved)
+    assert not any(u.kind == "PARSE_ERROR" for u in res.ctx.unresolved)
+    edges = {ep.path: e for e in res.ctx.graph.edges.values() for ep in e.endpoints}
+    assert "/dead" not in edges
+    assert "/api/v1/orders" in edges
+    assert edges["/api/v1/orders"].timeout.total_per_attempt.interval.hi == 4200
+    assert "/api/audit" in edges
+    assert edges["/api/audit"].timeout.total_per_attempt.interval.hi == 1500
+
+
+# ==================== P1-5: shared_deadline 不截断外层循环、Method 过滤、统计对齐 ====================
+def test_p1_5_frontend_outer_loop_not_truncated_method_filter_and_stats(work_tmp):
+    _write(
+        work_tmp,
+        "gw/src/main/resources/application.yml",
+        """server: {port: 8080}
+spring:
+  application: {name: gw}
+  cloud:
+    gateway:
+      httpclient: {connect-timeout: 500, response-timeout: 10s}
+      routes:
+        - id: get-only
+          uri: lb://order
+          predicates:
+            - Path=/api/orders/**
+            - Method=GET
+""",
+    )
+    _write(work_tmp, "order/src/main/resources/application.yml", "spring:\n  application: {name: order}\n")
+    _write(work_tmp, "web/package.json", '{"name":"web","dependencies":{"axios":"1","axios-retry":"4"}}')
+    _write(
+        work_tmp,
+        "web/src/api.ts",
+        """import axios from 'axios';
+import axiosRetry from 'axios-retry';
+const api = axios.create({ baseURL: 'http://localhost:8080', timeout: 5000 });
+axiosRetry(api, { retries: 2, retryDelay: () => 0, shouldResetTimeout: false });
+export async function looped() {
+  for (let i = 0; i < 3; i++) {
+    try { return await api.get('/api/orders/1'); }
+    catch (e) { if (i >= 2) throw e; }
+  }
+}
+const relApi = axios.create({ baseURL: '/api', timeout: 2000 });
+relApi.get('/orders/list');
+relApi.post('/orders/create', {});
+""",
+    )
+    res = run_scan(work_tmp, deterministic=True)
+    # 1. 外层 3 次循环 × 内层 axios-retry 共享 5000ms = 15000ms
+    loop_chain = next(
+        c for c in res.chains
+        if any("/api/orders/1" in ep.path for ep in res.ctx.graph.edges[c.edges[0]].endpoints)
+        and c.method_class == IDEMPOTENT
+    )
+    assert res.metrics_map[loop_chain.id].user_worst.hi == 15000
+
+    # 2. 相对路径 GET 匹配 Method=GET 路由为 INFERRED；POST 不应误绑该 GET 路由
+    rel_edges = {
+        (ep.method, ep.path): e
+        for e in res.ctx.graph.edges.values()
+        if e.kind in ("FE_GW", "FE_SVC")
+        for ep in e.endpoints
+    }
+    assert rel_edges[("GET", "/api/orders/list")].binding_status == "INFERRED"
+    assert rel_edges[("POST", "/api/orders/create")].binding_status == "UNKNOWN"
+
+    # 3. report.json 统计口径一致
+    cov = res.json_data["coverage"]
+    assert cov["frontend_requests"]["inferred"] == cov["inferred_bindings"]
+    assert cov["frontend_requests"]["unknown_targets"] == cov["unknown_bindings"]
+
+
+# ==================== P1-6: Profile 表达式、未闭合占位符、YAML Null/合并键、resources/config ====================
+def test_p1_6_profile_expr_unclosed_placeholder_yaml_null_merge_and_config_dir(work_tmp):
+    from dda.loaders import load_yaml
+    from dda.props import PropertySet, _profile_match, build_property_set
+
+    assert _profile_match("prod & cloud", ["prod", "cloud"]) is True
+    assert _profile_match("prod & cloud", ["prod"]) is False
+    assert _profile_match("(prod | stage) & !local", ["stage"]) is True
+    assert _profile_match("(prod | stage) & !local", ["stage", "local"]) is False
+    assert _profile_match("!dev,!test", ["dev"]) is False
+    assert _profile_match("!dev,!test", ["prod"]) is True
+
+    ps = PropertySet("demo")
+    val, kind, note = ps.resolve_placeholders("abc${FOO")
+    assert kind == SourceKind.UNKNOWN and "未闭合" in note
+
+    facts, _ = load_yaml(
+        "base: &base\n  connect: 300\n  read: 1000\n"
+        "child:\n  <<: *base\n  read: 2000\n"
+        "n1: Null\nn2: NULL\n",
+        "application.yml",
+    )
+    by_k = {f.key: f.value for f in facts}
+    assert by_k["child.connect"] == "300"
+    assert by_k["child.read"] == "2000"
+    assert by_k["n1"] == "" and by_k["n2"] == ""
+
+    res_dir = work_tmp / "src/main/resources"
+    _write(work_tmp, "src/main/resources/application.yml", "demo:\n  timeout: 1000\n")
+    _write(work_tmp, "src/main/resources/config/application.yml", "demo:\n  timeout: 2500\n")
+    ps2, _, _, _, _ = build_property_set("demo", res_dir, work_tmp, None, [], {})
+    assert ps2.get("demo.timeout").value == "2500"
+
+
+# ==================== P1-7: Gateway 简写占位符与 Feign 注解/Bean 边界 ====================
+def test_p1_7_gateway_shorthand_placeholder_and_feign_multimethod_never_retry(work_tmp):
+    repo = work_tmp / "gw-feign-p1"
+    _write(
+        repo,
+        "gw/src/main/resources/application.yml",
+        """spring:
+  application: {name: gw}
+  cloud:
+    gateway:
+      httpclient: {connect-timeout: 500, response-timeout: 3s}
+      routes:
+        - id: r1
+          uri: lb://order
+          predicates: [Path=/api/**]
+          filters:
+            - Retry=${GW_RETRIES}
+""",
+    )
+    _write(
+        repo,
+        "order/src/main/resources/application.yml",
+        """spring:
+  application: {name: order}
+feign:
+  client:
+    default-to-properties: false
+    config:
+      default: {connect-timeout: 200, read-timeout: 1000}
+""",
+    )
+    _write(
+        repo,
+        "order/src/main/java/demo/App.java",
+        """package demo;
+import feign.Retryer;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.cloud.openfeign.EnableFeignClients;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
+
+@Configuration
+class GlobalCfg {
+    @Bean
+    public Retryer globalRetryer() { return new Retryer.Default(100, 500, 3); }
+}
+
+class ClientNoRetryCfg {
+    @Bean
+    public Retryer noRetry() { return Retryer.NEVER_RETRY; }
+    // 非 @Bean 普通方法不应被识别
+    public Retryer helperOnly() { return new Retryer.Default(100, 500, 5); }
+}
+
+@FeignClient(name = "prod", configuration = ClientNoRetryCfg.class)
+@RequestMapping("/v1")
+interface ProdClient {
+    @RequestMapping(value = "/items", method = {RequestMethod.GET, RequestMethod.POST})
+    String mutate();
+}
+
+@EnableFeignClients(clients = ProdClient.class)
+class Consumer {
+    private final ProdClient client;
+    Consumer(ProdClient client) { this.client = client; }
+    void go() { client.mutate(); }
+}
+""",
+    )
+    _write(repo, "prod/src/main/resources/application.yml", "spring:\n  application: {name: prod}\n")
+    res = run_scan(repo, deterministic=True)
+
+    # 1. Gateway Retry=${GW_RETRIES} 不回退默认 3 次，而是 UNKNOWN [1, inf]
+    gw_edge = next(e for e in res.ctx.graph.edges.values() if e.kind == "GW_SVC")
+    assert gw_edge.retries[0].source == SourceKind.UNKNOWN
+    assert gw_edge.retries[0].attempts.has_inf
+
+    # 2. Feign 类级 @RequestMapping + 多方法数组同时生成 GET/POST；NEVER_RETRY 覆盖全局 Retryer.Default；旧前缀 default-to-properties 识别
+    f_edge = next(e for e in res.ctx.graph.edges.values() if e.kind == "FEIGN")
+    ep_labels = {ep.label for ep in f_edge.endpoints}
+    assert "GET /v1/items" in ep_labels and "POST /v1/items" in ep_labels
+    assert f_edge.retries == []
+    assert any("default-to-properties" in gap for gap in f_edge.analysis_gaps)
+
+
+# ==================== P1-8: Maven 仓内 BOM 与 JavaIndex 接收者/常量修复 ====================
+def test_p1_8_maven_inrepo_bom_and_java_index_injection_fixes(work_tmp):
+    repo = work_tmp / "bom-java"
+    _write(
+        repo,
+        "bom/pom.xml",
+        """<project>
+  <groupId>com.demo</groupId><artifactId>demo-bom</artifactId><version>1.0.0</version><packaging>pom</packaging>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>com.demo</groupId><artifactId>shared-api</artifactId><version>1.0.0</version></dependency>
+  </dependencies></dependencyManagement>
+</project>""",
+    )
+    _write(
+        repo,
+        "shared-api/pom.xml",
+        "<project><groupId>com.demo</groupId><artifactId>shared-api</artifactId><version>1.0.0</version></project>",
+    )
+    _write(
+        repo,
+        "shared-api/src/main/java/com/demo/api/InvClient.java",
+        """package com.demo.api;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.GetMapping;
+@FeignClient(name = "inv")
+public interface InvClient { @GetMapping("/stock") String stock(); }
+""",
+    )
+    _write(
+        repo,
+        "order/pom.xml",
+        """<project>
+  <groupId>com.demo</groupId><artifactId>order</artifactId><version>1.0.0</version>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>com.demo</groupId><artifactId>demo-bom</artifactId><version>1.0.0</version><type>pom</type><scope>import</scope></dependency>
+  </dependencies></dependencyManagement>
+  <dependencies>
+    <dependency><groupId>com.demo</groupId><artifactId>shared-api</artifactId></dependency>
+  </dependencies>
+</project>""",
+    )
+    _write(repo, "order/src/main/resources/application.yml", "spring:\n  application: {name: order}\n")
+    _write(
+        repo,
+        "order/src/main/java/com/demo/order/OrderApp.java",
+        """package com.demo.order;
+import com.demo.api.InvClient;
+import lombok.RequiredArgsConstructor;
+import org.springframework.cloud.openfeign.EnableFeignClients;
+
+class Constants { public static final String PKG = "com.demo.api"; }
+
+@EnableFeignClients(basePackages = Constants.PKG)
+public class OrderApp {}
+
+@RequiredArgsConstructor
+class LombokSvc {
+    private static final InvClient STATIC_CONST = null;
+    private InvClient finalNamedField;
+}
+
+class NoThisCtor {
+    private InvClient client;
+    NoThisCtor(InvClient invClient) { client = invClient; }
+    String check() { return client.stock(); }
+}
+""",
+    )
+    _write(repo, "inv/src/main/resources/application.yml", "spring:\n  application: {name: inv}\n")
+    res = run_scan(repo, deterministic=True)
+    # BOM 解析使 shared-api 可见，常量 basePackages + 无 this. 构造注入使绑定 RESOLVED
+    f_edge = next(e for e in res.ctx.graph.edges.values() if e.kind == "FEIGN")
+    assert f_edge.binding_status == "RESOLVED"
+    assert f_edge.callee == "svc:inv"
+
+    # LombokSvc 中的 static final 与字段名含 final 但非 final 修饰符的字段均不应被误判为注入字段
+    order_svc = res.ctx.services["order"]
+    jf = next(f for f in res.ctx.java_index.files["order"] if f.rel.endswith("OrderApp.java"))
+    lombok_t = next(t for t in jf.types() if t.name == "LombokSvc")
+    fields = res.ctx.java_index.receiver_fields(jf, lombok_t, res.ctx.java_index.visible_types(order_svc.module))
+    assert fields == {}
+
+
+# ==================== P1-9: _backoff_sum 无穷下界与共享预算截断总退避 ====================
+def test_p1_9_backoff_sum_inf_lower_bound_and_deadline_truncates_backoff():
+    from dda.calculator import _backoff_sum
+    from dda.interval import INF
+
+    rp = RetryPolicy("r", Interval(INF, INF), [Interval(0.0, 100.0)], False, False, None, "LOW", SourceKind.UNKNOWN)
+    b = _backoff_sum(rp, Interval(INF, INF))
+    assert b.lo == 0.0 and b.hi == INF
+
+    g = Graph()
+    g.add_node(Node("fe:w", "FE", "w"))
+    g.add_node(Node("svc:a", "SVC", "a"))
+    g.add_edge(
+        Edge(
+            "e1",
+            "fe:w",
+            "svc:a",
+            "FE_SVC",
+            "api",
+            timeout=TimeoutPolicy(
+                total_per_attempt=TimeValue(Interval.exact(1000), SourceKind.EXPLICIT),
+                total_deadline=TimeValue(Interval.exact(1000), SourceKind.EXPLICIT),
+            ),
+            retries=[
+                RetryPolicy("axios-retry", Interval.exact(4), [Interval.exact(1000)] * 3, False, False, None, "HIGH", SourceKind.EXPLICIT)
+            ],
+        )
+    )
+    cm = compute_chain(Chain("c1", "fe:w", ["fe:w", "svc:a"], ["e1"], IDEMPOTENT), g)
+    assert cm.edges[0].observed.hi == 1000
+    assert cm.edges[0].backoff_total.hi == 1000
+
+
+# ==================== P1-10: monorepo 前端、同名隔离、all-profiles 与 extra-config ====================
+def test_p1_10_monorepo_frontends_all_profiles_unknown_and_dump_stage_guard(work_tmp, monkeypatch):
+    repo = work_tmp / "mono"
+    _write(repo, "package.json", '{"name":"root","workspaces":["apps/*"],"dependencies":{"axios":"1"}}')
+    _write(repo, "apps/a/package.json", '{"name":"web"}')
+    _write(repo, "apps/a/pages/index.ts", "import axios from 'axios';\naxios.create({timeout: 1000}).get('http://localhost:9001/a');\n")
+    _write(repo, "apps/b/package.json", '{"name":"web"}')
+    _write(repo, "apps/b/src/index.ts", "import axios from 'axios';\naxios.create({timeout: 2000}).get('http://localhost:9001/b');\n")
+    # 后端服务仅在 --extra-config 中声明 spring.application.name
+    _write(repo, "svc/pom.xml", "<project><artifactId>svc</artifactId></project>")
+    _write(repo, "svc/src/main/resources/application.yml", "server: {port: 9001}\n")
+    ext_cfg = work_tmp / "ext/svc.yml"
+    _write(work_tmp, "ext/svc.yml", "spring:\n  application: {name: svc}\n")
+
+    res = run_scan(repo, extra_configs=[ext_cfg], deterministic=True)
+    fe_nodes = [n for n in res.ctx.graph.nodes.values() if n.kind == "FE"]
+    assert len(fe_nodes) == 2
+    assert len({n.id for n in fe_nodes}) == 2
+    assert all("@" in n.id for n in fe_nodes)
+    assert "svc" in res.ctx.services
+
+    # --all-profiles 区分 UNKNOWN ([0, inf]) 与 UNBOUNDED ([inf, inf])
+    repo_unk = work_tmp / "unk-prof"
+    _write(
+        repo_unk,
+        "gw/src/main/resources/application.yml",
+        """spring:
+  application: {name: gw}
+  cloud:
+    gateway:
+      httpclient:
+        connect-timeout: 500
+        response-timeout: "${UNKNOWN_RESP}"
+      routes:
+        - id: r1
+          uri: lb://order
+          predicates: [Path=/api/**]
+""",
+    )
+    _write(repo_unk, "order/src/main/resources/application.yml", "spring:\n  application: {name: order}\n")
+    out_all = work_tmp / "out-all"
+    cli_main(["scan", str(repo_unk), "--all-profiles", "--deterministic", "--out", str(out_all)])
+    import json
+    comp = json.loads((out_all / "report.json").read_text(encoding="utf-8"))["profile_comparison"]
+    assert comp[0]["max_user_worst"] != "无上限"
+    assert "未知上界" in comp[0]["max_user_worst"]
+
+    # diff --dump-stage 与 scan --all-profiles --dump-stage 均返回参数错误 3
+    assert cli_main(["diff", str(repo_unk), "--base", "HEAD", "--dump-stage", "graph"]) == 3
+    assert cli_main(["scan", str(repo_unk), "--all-profiles", "--dump-stage", "graph"]) == 3
+
+    # 语言包版本校验生效
+    from importlib.metadata import version as real_version
+    monkeypatch.setattr("dda.pipeline.version", lambda name: "0.0.1" if name == "tree-sitter-java" else real_version(name))
+    with pytest.raises(ValueError, match="tree-sitter-java"):
+        run_scan(repo_unk)
+
+
+# ==================== P1-11: check_env.py 预发布版本与 ~= / 非法约束 ====================
+def test_p1_11_check_env_prerelease_compatible_and_invalid_spec():
+    import importlib.util
+
+    root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location("check_env_p1_11", root / "scripts/check_env.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod._satisfies("0.26.1a1", "==0.26.1") is False
+    assert mod._satisfies("0.26.1rc1", ">=0.26.1") is False
+    assert mod._satisfies("0.26.1", "==0.26.1") is True
+    assert mod._satisfies("0.26.1", "~=0.26") is True
+    assert mod._satisfies("0.27.0", "~=0.26") is True
+    assert mod._satisfies("99.0.0", "~=0.26") is False
+    assert mod._satisfies("0.26.1", "~=0.26.0") is True
+    assert mod._satisfies("0.27.0", "~=0.26.0") is False
+    assert mod._satisfies("1.0.0", "??1.0") is False

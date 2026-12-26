@@ -152,14 +152,12 @@ class SyntaxMixin:
             for m in matches:
                 masked[m.start(2) : m.end(2)] = raw[m.start(2) : m.end(2)]
             raw = "".join(masked)
-            suffix = (
-                ".ts"
-                if any(
-                    re.search(r"lang\s*=\s*[\"\']tsx?[\"\']", m.group(1))
-                    for m in matches
-                )
-                else ".js"
-            )
+            if any(re.search(r"lang\s*=\s*[\"\']tsx[\"\']", m.group(1), re.I) for m in matches):
+                suffix = ".tsx"
+            elif any(re.search(r"lang\s*=\s*[\"\']ts[\"\']", m.group(1), re.I) for m in matches):
+                suffix = ".ts"
+            else:
+                suffix = ".js"
         src = raw.encode("utf-8")
         parser = self.parsers[
             "tsx" if suffix == ".tsx" else "ts" if suffix == ".ts" else "js"

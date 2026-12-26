@@ -13,7 +13,7 @@ from .extractors import run_all_extractors
 from .graph import ScanContext, Service
 from .interval import Interval
 from .model import Chain, ChainMetrics, Evidence, Finding, Node, SourceKind, Unresolved, stable_id
-from .props import EXTS, build_property_set, list_profiles, read_config_file
+from .props import EXTS, build_property_set, extract_profile_names, list_profiles, read_config_file
 from .report import build_json_report, compute_exit_code, render_json, render_markdown, scan_status
 from .rules import evaluate_rules
 from .solver import ChainSolveResult, solve_for_chains
@@ -110,16 +110,27 @@ def run_scan(
     deterministic: bool = False,
     force_fallback_yaml: bool = False,
 ) -> ScanResult:
-    try:
-        parser_version = version('tree-sitter')
-    except PackageNotFoundError:
-        parser_version = None
-    if parser_version != '0.26.1':
-        raise ValueError(f'需要已验证的 tree-sitter==0.26.1，当前为 {parser_version or "未安装"}；请安装 requirements.txt')
+    required_parsers = (
+        ("tree-sitter", "0.26.1"),
+        ("tree-sitter-javascript", "0.25.0"),
+        ("tree-sitter-typescript", "0.23.2"),
+        ("tree-sitter-java", "0.23.5"),
+    )
+    parser_version = None
+    for pkg_name, req_ver in required_parsers:
+        try:
+            got_ver = version(pkg_name)
+        except PackageNotFoundError:
+            got_ver = None
+        if got_ver != req_ver:
+            raise ValueError(f"需要已验证的 {pkg_name}=={req_ver}，当前为 {got_ver or '未安装'}；请安装 requirements.txt")
+        if pkg_name == "tree-sitter":
+            parser_version = got_ver
     root = repo.resolve()
     if slo_ms is not None and slo_ms <= 0:
         raise ValueError("--slo 必须为正整数毫秒")
     skipped_links: list[str] = []
+    skipped_large_files: list[str] = []
     if config_path is not None:
         cfg_file: Path | None = config_path.resolve()
     else:
@@ -135,7 +146,13 @@ def run_scan(
         cfg["frontend_mode"] = frontend_mode
     eff_profile = profile or cfg.get("profile")
 
-    modules, fronts = walk(root, cfg.get("exclude") or [], skipped_links=skipped_links)
+    modules, fronts = walk(
+        root,
+        cfg.get("exclude") or [],
+        skipped_links=skipped_links,
+        frontend_src_dirs=cfg.get("frontend_src_dirs"),
+        skipped_large_files=skipped_large_files,
+    )
     from .maven import MavenIndex
     from .java_index import JavaIndex
     maven = MavenIndex(modules)
@@ -149,6 +166,13 @@ def run_scan(
             f"跳过指向仓库外部的符号链接: {rel_link}",
             [Evidence(rel_link, 0, "symlink", rel_link)],
             "外部链接目标未纳入静态分析，可能导致配置或源码遗漏",
+        ))
+    for rel_large in sorted(set(skipped_large_files)):
+        ctx.unresolved.append(Unresolved(
+            "SKIPPED_LARGE_FILE",
+            f"跳过超大源码文件（超过单文件大小上限）: {rel_large}",
+            [Evidence(rel_large, 0, "large_file", rel_large)],
+            "超大生成/压缩文件未纳入静态分析，可能遗漏其中声明的调用或配置",
         ))
     ctx.java_index = JavaIndex(root, modules, maven)
     for w in cfg_warns:
@@ -183,6 +207,7 @@ def run_scan(
         probed.append((mod, ps0, act, ufiles, unres, deg))
 
     gw_artifacts = frozenset({"spring-cloud-starter-gateway", "spring-cloud-starter-gateway-server-webflux"})
+    extra_map = cfg.get("extra_config_map") or {}
     for mod, ps0, act, ufiles, unres, _ in probed:
         name_res = ps0.get("spring.application.name")
         has_gw_dep = (
@@ -191,7 +216,25 @@ def run_scan(
             else any(has_dep(mod.pom_text, a) for a in gw_artifacts)
         )
         is_gw = has_gw_dep or ps0.has_prefix("spring.cloud.gateway")
-        if name_res is None and not is_gw:
+        fallback_name = Path(mod.rel).name if mod.rel else root.name
+        pre_matched_extra: list[Path] = []
+        if name_res is None and not is_gw and extra_files:
+            # 若模块在本地无 spring.application.name，但通过 --extra-config（或 extra_config_map）按目录名映射了外部快照，先尝试合并外部快照。
+            for cand_name in dict.fromkeys(x for x in (mod.rel, fallback_name) if x):
+                m_ex, c_ex = _map_extra_files_to_service(
+                    cand_name, act, ps0, extra_files, root, extra_map, evidence_paths
+                )
+                if m_ex:
+                    pre_matched_extra = m_ex
+                    all_claimed |= c_ex
+                    ps0, act, ufiles, unres, deg = build_property_set(
+                        cand_name, mod.resource_dir, root, eff_profile, m_ex, cfg.get("env") or {}, force_fallback_yaml, evidence_paths
+                    )
+                    ctx.degraded = ctx.degraded or deg
+                    name_res = ps0.get("spring.application.name")
+                    is_gw = has_gw_dep or ps0.has_prefix("spring.cloud.gateway")
+                    break
+        if name_res is None and not is_gw and not pre_matched_extra:
             # 无 spring.application.name 的普通库模块不建服务节点，但保留解析错误
             ctx.unresolved.extend(u for u in unres if u.kind == "PARSE_ERROR")
             continue
@@ -199,15 +242,16 @@ def run_scan(
         svc_name = (
             name_res.value.strip()
             if (name_res and name_res.source != SourceKind.UNKNOWN and name_res.value.strip())
-            else (Path(mod.rel).name if mod.rel else root.name)
+            else fallback_name
         )
         matched_extra, claimed = _map_extra_files_to_service(
-            svc_name, act, ps0, extra_files, root, cfg.get("extra_config_map") or {}, evidence_paths
+            svc_name, act, ps0, extra_files, root, extra_map, evidence_paths
         )
         all_claimed |= claimed
-        if matched_extra:
+        merged_extra = list(dict.fromkeys([*pre_matched_extra, *matched_extra]))
+        if merged_extra and merged_extra != pre_matched_extra:
             ps, act, ufiles, unres, deg = build_property_set(
-                svc_name, mod.resource_dir, root, eff_profile, matched_extra, cfg.get("env") or {}, force_fallback_yaml, evidence_paths
+                svc_name, mod.resource_dir, root, eff_profile, merged_extra, cfg.get("env") or {}, force_fallback_yaml, evidence_paths
             )
             ctx.degraded = ctx.degraded or deg
         else:
@@ -358,5 +402,5 @@ def discover_all_profiles(repo: Path, config_path: Path | None = None, extra_con
         loaded, _ = read_config_file(extra, root, evidence_path=extra.name)
         for fact in loaded.facts if loaded else []:
             if fact.doc_profile:
-                profs.update(x.strip().lstrip("!") for x in fact.doc_profile.replace("|", ",").split(",") if x.strip())
+                profs.update(extract_profile_names(fact.doc_profile))
     return sorted(profs)

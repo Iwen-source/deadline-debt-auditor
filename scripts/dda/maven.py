@@ -97,16 +97,49 @@ class MavenIndex:
         return tuple(substitute(self._raw_coord(doc, key), self.props(rel))
                      for key in ("groupId", "artifactId", "version"))
 
+    def _managed_versions(
+        self,
+        rel: str,
+        props: dict[str, str],
+        seen: frozenset[str] = frozenset(),
+    ) -> dict[tuple[str | None, str | None], str | None]:
+        """收集依赖管理版本表，支持展开仓内 BOM（scope=import, type=pom）并防循环。"""
+        if rel in seen or rel not in self.xml:
+            return {}
+        seen = seen | {rel}
+        managed: dict[tuple[str | None, str | None], str | None] = {}
+        for item in reversed(self.lineage(rel)):
+            doc = self.xml[item]
+            imported: dict[tuple[str | None, str | None], str | None] = {}
+            direct: dict[tuple[str | None, str | None], str | None] = {}
+            for dep in doc.findall("dependencyManagement/dependencies/dependency"):
+                group = substitute(dep.findtext("groupId"), props)
+                art = substitute(dep.findtext("artifactId"), props)
+                ver = substitute(dep.findtext("version"), props)
+                scope = substitute(dep.findtext("scope"), props)
+                dtype = substitute(dep.findtext("type"), props)
+                if scope == "import" and dtype == "pom":
+                    coord = (group, art, ver)
+                    if all(coord):
+                        cands = [name for name in self.xml if self.coordinate(name) == coord]
+                        if len(cands) == 1 and cands[0] not in seen:
+                            bom_rel = cands[0]
+                            bom_managed = self._managed_versions(bom_rel, self.props(bom_rel), seen)
+                            for bk, bv in bom_managed.items():
+                                imported.setdefault(bk, bv)
+                else:
+                    direct[(group, art)] = ver
+            managed.update(imported)
+            managed.update(direct)
+        return managed
+
     def dependencies(self, rel: str):
         """返回实际基础依赖；management本身不激活依赖，子声明覆盖父声明。"""
         props = self.props(rel)
-        managed = {}
+        managed = self._managed_versions(rel, props)
         declared = {}
         for item in reversed(self.lineage(rel)):
             doc = self.xml[item]
-            for dep in doc.findall("dependencyManagement/dependencies/dependency"):
-                key = tuple(substitute(dep.findtext(k), props) for k in ("groupId", "artifactId"))
-                managed[key] = substitute(dep.findtext("version"), props)
             for dep in doc.findall("dependencies/dependency"):
                 key = tuple(substitute(dep.findtext(k), props) for k in ("groupId", "artifactId"))
                 declared[key] = dep

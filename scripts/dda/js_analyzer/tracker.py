@@ -21,11 +21,12 @@ from .syntax import (
 
 class TrackerMixin:
     def default_instance(self, mod):
-        if mod.path not in self.default_instances:
+        if self.global_axios_instance is None:
             instance = Instance(mod, "axios", {}, mod.tree.root_node)
-            self.default_instances[mod.path] = instance
+            self.global_axios_instance = instance
             self.instances.append(instance)
-        return self.default_instances[mod.path]
+        self.default_instances[mod.path] = self.global_axios_instance
+        return self.global_axios_instance
 
     def function(self, node, env, mod, name=""):
         f = Function(
@@ -149,7 +150,9 @@ class TrackerMixin:
             )
         if typ == "if_statement":
             condition = self.value(child(n, "condition"), env, mod)
-            if isinstance(condition, (bool, int, str)):
+            if isinstance(condition, (bool, int, float, str)) and not (
+                isinstance(condition, float) and math.isnan(condition)
+            ):
                 return self.statement(
                     child(n, "consequence") if condition else child(n, "alternative"),
                     env,
@@ -183,6 +186,7 @@ class TrackerMixin:
         if typ == "try_statement":
             handler = child(n, "handler")
             body = child(n, "body")
+            finalizer = child(n, "finalizer")
             repeated = self._detect_callback_retry_targets(body, handler, env, mod)
             if repeated:
                 rp = self.retry_policy(2, handler, env, mod, "callback-retry")
@@ -190,17 +194,20 @@ class TrackerMixin:
                 self.callback_retry_hooks.append((repeated, rp, state))
                 result = self.statement(body, env, mod)
                 self.callback_retry_hooks.pop()
-                if state["triggered"]:
-                    return result
-                local = Env(env)
-                local[mod.text(child(handler, "parameter"))] = UNKNOWN
-                self.statement(child(handler, "body"), local, mod)
+                if not state["triggered"]:
+                    local = Env(env)
+                    local[mod.text(child(handler, "parameter"))] = UNKNOWN
+                    self.statement(child(handler, "body"), local, mod)
+                if finalizer:
+                    self.statement(finalizer, env, mod)
                 return result
             result = self.statement(body, env, mod)
             if handler:
                 local = Env(env)
                 local[mod.text(child(handler, "parameter"))] = UNKNOWN
                 self.statement(child(handler, "body"), local, mod)
+            if finalizer:
+                self.statement(finalizer, env, mod)
             return result
         if typ in ("else_clause", "finally_clause"):
             return self.statement(n.named_children[-1], env, mod)
@@ -222,8 +229,12 @@ class TrackerMixin:
         ):
             return env.get(text)
         if typ == "number":
+            num_s = text.replace("_", "")
             try:
-                return float(text.replace("_", ""))
+                if re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|\d+)", num_s):
+                    return int(num_s, 0)
+                val = float(num_s)
+                return int(val) if math.isfinite(val) and val.is_integer() and "." not in num_s and "e" not in num_s.lower() else val
             except ValueError:
                 return UNKNOWN
         if typ in ("true", "false"):
@@ -247,9 +258,12 @@ class TrackerMixin:
                     if c.type == "template_substitution"
                     else mod.text(c)
                 )
-                if not isinstance(val, (str, int, float)):
+                if not isinstance(val, (str, int, float)) or isinstance(val, bool):
                     return UNKNOWN
-                out += str(val)
+                if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+                    out += str(int(val))
+                else:
+                    out += str(val)
             return out
         if typ in (
             "parenthesized_expression",
@@ -380,7 +394,8 @@ class TrackerMixin:
             right = self.value(child(n, "right"), env, mod)
             if typ == "augmented_assignment_expression":
                 before = self.value(left, env, mod)
-                operator = mod.text(n.children[1])
+                op_node = n.child_by_field_name("operator")
+                operator = mod.text(op_node) if op_node else mod.text(n.children[1])
                 right = arithmetic(before, right, operator[:-1])
             if left.type == "identifier":
                 env.assign(mod.text(left), right)
@@ -439,10 +454,15 @@ class TrackerMixin:
         ) and obj == ("builtin", "axios"):
             obj = self.default_instance(mod)
         if obj == ("builtin", "axios") and prop == "create":
+            cfg_dict = (
+                args[0]
+                if (args and isinstance(args[0], dict))
+                else ({} if not args else {"*": UNKNOWN})
+            )
             inst = Instance(
                 mod,
                 name or "default",
-                args[0] if args and isinstance(args[0], dict) else {"*": UNKNOWN},
+                cfg_dict,
                 n,
             )
             self.instances.append(inst)
@@ -527,9 +547,11 @@ class TrackerMixin:
                 else UNKNOWN if args and isinstance(args[0], Unknown) else False
             )
         if text in ("Math.min", "Math.max"):
-            if all(isinstance(a, (int, float)) for a in args):
+            if not args:
+                return UNKNOWN
+            if all(isinstance(a, (int, float)) and not isinstance(a, bool) for a in args):
                 return (min if text.endswith("min") else max)(args)
-            known = [a for a in args if isinstance(a, (int, float))]
+            known = [a for a in args if isinstance(a, (int, float)) and not isinstance(a, bool)]
             if known and text.endswith("min"):
                 return Interval(0, max(0, min(known)))
             return UNKNOWN

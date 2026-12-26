@@ -167,14 +167,25 @@ def _extract_filters_retries(ctx: ScanContext, svc: Service, prefix: str) -> lis
                 ev = ctx.ev(shorthand.evidence)
                 arg_str = (m.group(1) or "").strip()
                 parts = [x.strip() for x in arg_str.split(",")] if arg_str else []
-                if parts and parts[0].isdigit():
+                if shorthand.source == SourceKind.UNKNOWN:
+                    attempts = Interval(1.0, float("inf"), (ev.id,))
+                    src = SourceKind.UNKNOWN
+                    evs_short = [ev]
+                elif not parts:
+                    attempts, src, d_evs, _ = resolve_count(ctx, None, add_initial=True, default_id="gateway.retry.retries")
+                    evs_short = [ev] + [e for e in d_evs if e != ev]
+                elif re.fullmatch(r"\d+", parts[0]):
                     n = int(parts[0]) + 1
                     attempts = Interval.exact(n, (ev.id,))
                     src = shorthand.source
                     evs_short = [ev]
                 else:
-                    attempts, src, d_evs, _ = resolve_count(ctx, None, add_initial=True, default_id="gateway.retry.retries")
-                    evs_short = [ev] + [e for e in d_evs if e != ev]
+                    attempts = Interval(1.0, float("inf"), (ev.id,))
+                    src = SourceKind.UNKNOWN
+                    evs_short = [ev]
+                    ctx.unresolved.append(
+                        Unresolved("PARSE_ERROR", f"Gateway 简写 Retry 次数无法解析: {shorthand.value}", [ev])
+                    )
                 # Retry=retries,statuses,methods,series
                 methods = {parts[2].upper()} if len(parts) >= 3 and parts[2] else set(defaults.raw("gateway.retry.methods"))
                 out.append(

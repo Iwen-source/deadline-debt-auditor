@@ -67,28 +67,50 @@ def _join(prefix: str, seg: str) -> str:
     return prefix + "." + seg
 
 
+def _mapping_entries(node, rel: str, ancestors: frozenset[int]) -> list[tuple[str, object]]:
+    """展开 MappingNode 的显式键与无循环 YAML `<<:` 合并键（显式键覆盖合并键）。"""
+    explicit: list[tuple[str, object]] = []
+    explicit_keys: set[str] = set()
+    merge_nodes: list[object] = []
+    for k, v in node.value:
+        if not isinstance(k, yaml.ScalarNode):
+            raise LoadError(f"{rel}:{k.start_mark.line + 1}: 配置键必须为标量")
+        if k.tag == "tag:yaml.org,2002:merge":
+            merge_nodes.append(v)
+            continue
+        if k.value in explicit_keys:
+            raise LoadError(f"{rel}:{k.start_mark.line + 1}: 重复 YAML 键 {k.value!r}")
+        explicit_keys.add(k.value)
+        explicit.append((str(k.value), v))
+
+    merged: dict[str, object] = {}
+    for mv in merge_nodes:
+        targets = mv.value if isinstance(mv, yaml.SequenceNode) else [mv]
+        for target in targets:
+            if not isinstance(target, yaml.MappingNode):
+                raise LoadError(f"{rel}:{target.start_mark.line + 1}: YAML 合并键目标必须为映射")
+            if id(target) in ancestors:
+                raise LoadError(f"{rel}:{target.start_mark.line + 1}: 不支持循环 YAML 别名")
+            for mk, mval in _mapping_entries(target, rel, ancestors | {id(target)}):
+                if mk not in explicit_keys and mk not in merged:
+                    merged[mk] = mval
+    return [*merged.items(), *explicit]
+
+
 def _flatten(node, prefix: str, rel: str, doc: int, out: list[RawFact], ancestors: frozenset[int] = frozenset()) -> None:
     if id(node) in ancestors:
         raise LoadError(f"{rel}:{node.start_mark.line + 1}: 不支持循环 YAML 别名")
     ancestors = ancestors | {id(node)}
     if isinstance(node, yaml.MappingNode):
-        keys: set[str] = set()
-        for k, v in node.value:
-            if not isinstance(k, yaml.ScalarNode):
-                raise LoadError(f"{rel}:{k.start_mark.line + 1}: 配置键必须为标量")
-            if k.value in keys:
-                raise LoadError(f"{rel}:{k.start_mark.line + 1}: 重复 YAML 键 {k.value!r}")
-            if k.tag == "tag:yaml.org,2002:merge":
-                raise LoadError(f"{rel}:{k.start_mark.line + 1}: 暂不支持 YAML 合并键，请提供展开后的配置")
-            keys.add(k.value)
-            _flatten(v, _join(prefix, str(k.value)), rel, doc, out, ancestors)
+        for k_str, v in _mapping_entries(node, rel, ancestors):
+            _flatten(v, _join(prefix, k_str), rel, doc, out, ancestors)
     elif isinstance(node, yaml.SequenceNode):
         if not node.value:
             out.append(RawFact(prefix, "", rel, node.start_mark.line + 1, doc))
         for i, v in enumerate(node.value):
             _flatten(v, f"{prefix}[{i}]", rel, doc, out, ancestors)
     elif isinstance(node, yaml.ScalarNode):
-        val = "" if node.value in ("~", "null") and node.style is None else str(node.value)
+        val = "" if node.tag == "tag:yaml.org,2002:null" and node.style is None else str(node.value)
         out.append(RawFact(prefix, val, rel, node.start_mark.line + 1, doc))
 
 

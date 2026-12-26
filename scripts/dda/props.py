@@ -161,6 +161,8 @@ class PropertySet:
                 if raw[k] == "}":
                     lvl -= 1
                 k += 1
+            if lvl != 0:
+                return raw, SourceKind.UNKNOWN, "存在未闭合占位符"
             body = raw[j + 2: k - 1]
             name, default = _split_default(body)
             val, sub_kind, note = self._lookup(name, default, depth)
@@ -204,19 +206,68 @@ CONFIG_BASENAMES = ("bootstrap", "application")
 EXTS = (".yml", ".yaml", ".properties")
 
 
+def extract_profile_names(cond: str) -> list[str]:
+    """从 Spring profile 表达式中提取涉及的 profile 名称。"""
+    return [tok for tok in re.split(r"[\s,|&!()]+", cond) if tok]
+
+
 def _profile_match(cond: str | None, active: list[str]) -> bool:
     if cond is None:
         return True
-    for alt in re.split(r"[,|]", cond):
-        alt = alt.strip()
-        if not alt:
-            continue
-        if alt.startswith("!"):
-            if alt[1:].strip() not in active:
-                return True
-        elif alt in active:
-            return True
-    return False
+    text = cond.strip()
+    if not text:
+        return True
+    active_set = set(active)
+    # 兼容旧逗号写法：全否定 `!dev,!test` 按 AND 语义（均不能命中）；否则交由标准布尔表达式求值。
+    if "," in text and not any(op in text for op in "&|()"):
+        parts = [p.strip() for p in text.split(",") if p.strip()]
+        if parts and all(p.startswith("!") for p in parts):
+            return all(p[1:].strip() not in active_set for p in parts)
+
+    tokens = re.findall(r"\(|\)|!|&|\||,|[^\s()!&|,]+", text)
+    if not tokens:
+        return True
+    pos = 0
+
+    def peek() -> str | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def parse_or() -> bool:
+        nonlocal pos
+        val = parse_and()
+        while peek() in ("|", ","):
+            pos += 1
+            rhs = parse_and()
+            val = val or rhs
+        return val
+
+    def parse_and() -> bool:
+        nonlocal pos
+        val = parse_not()
+        while peek() == "&":
+            pos += 1
+            rhs = parse_not()
+            val = val and rhs
+        return val
+
+    def parse_not() -> bool:
+        nonlocal pos
+        if peek() == "!":
+            pos += 1
+            return not parse_not()
+        if peek() == "(":
+            pos += 1
+            val = parse_or()
+            if peek() == ")":
+                pos += 1
+            return val
+        tok = peek()
+        if tok is None or tok in (")", "&", "|", ","):
+            return False
+        pos += 1
+        return tok in active_set
+
+    return parse_or()
 
 
 @dataclass
@@ -261,18 +312,29 @@ def read_config_file(path: Path, root: Path, force_fallback: bool = False, evide
 
 
 def config_files(resource_dir: Path, root: Path | None = None) -> dict[str, list[Path]]:
-    """按 base / profile 分组：{'bootstrap': [...], 'application': [...], 'application-prod': [...]}。"""
+    """按 base / profile 分组：{'bootstrap': [...], 'application': [...], 'application-prod': [...]}。
+    按 Spring Boot ConfigData 优先级同时扫描 resource_dir 与 resource_dir/config（后者覆盖前者）。
+    """
     groups: dict[str, list[Path]] = {}
     if not resource_dir.is_dir():
         return groups
     if root is not None and not is_within_root(resource_dir, root):
         return groups
-    for p in sorted(resource_dir.iterdir()):
-        if p.is_file() and p.suffix in EXTS and p.stem.split("-")[0] in CONFIG_BASENAMES:
-            groups.setdefault(p.stem, []).append(p)
-    # yml 先、properties 后（后者覆盖）
-    for k in groups:
-        groups[k].sort(key=lambda x: (x.suffix == ".properties", x.name))
+    search_dirs: list[tuple[int, Path]] = [(0, resource_dir)]
+    cfg_sub = resource_dir / "config"
+    if cfg_sub.is_dir() and (root is None or is_within_root(cfg_sub, root)):
+        search_dirs.append((1, cfg_sub))
+    for rank, cur_dir in search_dirs:
+        cur_groups: dict[str, list[Path]] = {}
+        for p in sorted(cur_dir.iterdir()):
+            if p.is_file() and p.suffix in EXTS and p.stem.split("-")[0] in CONFIG_BASENAMES:
+                if root is not None and not is_within_root(p, root):
+                    continue
+                cur_groups.setdefault(p.stem, []).append(p)
+        # 同目录内 yml 先、properties 后（后者覆盖）；config/ 子目录整体排在根目录之后
+        for k, paths in cur_groups.items():
+            paths.sort(key=lambda x: (x.suffix == ".properties", x.name))
+            groups.setdefault(k, []).extend(paths)
     return groups
 
 
@@ -358,8 +420,5 @@ def list_profiles(resource_dir: Path, root: Path) -> list[str]:
             lf, _ = read_config_file(p, root)
             for f in (lf.facts if lf else []):
                 if f.doc_profile:
-                    for alt in re.split(r"[,|]", f.doc_profile):
-                        alt = alt.strip().lstrip("!")
-                        if alt:
-                            profs.add(alt)
+                    profs.update(extract_profile_names(f.doc_profile))
     return sorted(profs)

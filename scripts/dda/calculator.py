@@ -12,7 +12,9 @@ def _backoff_sum(rp: RetryPolicy, attempts: Interval) -> Interval:
         if n <= 1:
             return Interval.ZERO
         if n == INF:
-            return Interval.unbounded() if any(b.hi > 0 for b in rp.backoff_ms) else Interval.ZERO
+            lo = INF if any(b.lo > 0 for b in rp.backoff_ms) else 0.0
+            hi = INF if any(b.hi > 0 for b in rp.backoff_ms) else 0.0
+            return Interval(lo, hi)
         cnt = int(round(n)) - 1
         if not rp.backoff_ms:
             return Interval.ZERO
@@ -209,11 +211,26 @@ def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
                 obs = n_iv.mul(obs) + b_iv
                 obs_wall = n_iv.mul(obs_wall) + b_iv
                 total_attempts = total_attempts.mul(n_iv)
+                if rp.shared_deadline is not None:
+                    leaf_sources.append(rp.shared_deadline.source)
+                    dl = rp.shared_deadline.interval
+                    if total_backoff.hi > dl.hi or total_backoff.lo > dl.lo:
+                        cap_notes.append(f"{rp.mechanism} 配置退避 {total_backoff.fmt()} 受层内共享预算 {dl.fmt()} 截断")
+                    obs = obs.min(dl)
+                    obs_wall = obs_wall.min(dl)
+                    total_backoff = total_backoff.min(dl)
+                    if n_iv.hi > 1:
+                        lo_att = (total_attempts.lo / n_iv.lo) if (n_iv.lo > 0 and n_iv.lo != INF and total_attempts.lo != INF) else 1.0
+                        total_attempts = Interval(max(1.0, lo_att), total_attempts.hi, total_attempts.prov)
+                    cap_notes.append(f"{rp.mechanism} 共享层内预算 {dl.fmt()}，N 为潜在次数上界")
 
         if edge.timeout.total_deadline is not None:
             deadline = edge.timeout.total_deadline.interval
+            if total_backoff.hi > deadline.hi or total_backoff.lo > deadline.lo:
+                cap_notes.append(f"配置退避 {total_backoff.fmt()} 受共享预算 {deadline.fmt()} 截断")
             obs = obs.min(deadline)
             obs_wall = obs_wall.min(deadline)
+            total_backoff = total_backoff.min(deadline)
             if total_attempts.hi > 1:
                 # 最大配置次数可能在共享预算耗尽前无法全部执行。
                 total_attempts = Interval(1.0, total_attempts.hi, total_attempts.prov)

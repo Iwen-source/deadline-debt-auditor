@@ -24,24 +24,75 @@ IMPORT_MAP = {
 }
 
 _SPEC_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\s*(.*)$")
-_CLAUSE_RE = re.compile(r"^\s*(==|!=|>=|<=|>|<)\s*([0-9]+(?:\.[0-9]+)*)\s*$")
+_CLAUSE_RE = re.compile(
+    r"^\s*(==|!=|>=|<=|>|<|~=)\s*([0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc|alpha|beta|pre|preview)\d*|\.post\d+|\.dev\d+)?)\s*$",
+    re.I,
+)
+_VER_RE = re.compile(
+    r"^\s*(?:(?P<epoch>\d+)!)?"
+    r"(?P<release>\d+(?:\.\d+)*)"
+    r"(?:[-_.]?(?P<pre_l>a|alpha|b|beta|c|rc|pre|preview)[-_.]?(?P<pre_n>\d*))?"
+    r"(?:[-_.]?(?:post|rev|r)[-_.]?(?P<post_n>\d*))?"
+    r"(?:[-_.]?dev[-_.]?(?P<dev_n>\d*))?"
+    r"(?:\+[A-Za-z0-9._-]+)?\s*$",
+    re.I,
+)
+_PRE_RANK = {"a": 1, "alpha": 1, "b": 2, "beta": 2, "c": 3, "rc": 3, "pre": 3, "preview": 3}
+
+
+def _ver_key(ver: str) -> tuple | None:
+    """按 PEP 440 规则解析版本排序键：dev < a < b < rc < 正式版 < post。"""
+    m = _VER_RE.match(ver.strip())
+    if not m:
+        return None
+    epoch = int(m.group("epoch") or 0)
+    release = tuple(int(x) for x in m.group("release").split("."))
+    # 尾部 0 归一化（0.26 == 0.26.0）
+    trimmed = list(release)
+    while len(trimmed) > 1 and trimmed[-1] == 0:
+        trimmed.pop()
+    rel_norm = tuple(trimmed)
+
+    pre_l = m.group("pre_l")
+    post_n = m.group("post_n")
+    dev_n = m.group("dev_n")
+    if pre_l is None and post_n is None and dev_n is not None:
+        stage = (0, 0, int(dev_n or 0))
+    elif pre_l is not None:
+        dev_part = (0, int(dev_n or 0)) if dev_n is not None else (1, 0)
+        stage = (1, _PRE_RANK[pre_l.lower()], int(m.group("pre_n") or 0), dev_part)
+    elif post_n is not None:
+        dev_part = (0, int(dev_n or 0)) if dev_n is not None else (1, 0)
+        stage = (3, int(post_n or 0), dev_part)
+    else:
+        stage = (2, 0, 0)
+    return (epoch, rel_norm, stage, release)
 
 
 def _ver_tuple(ver: str) -> tuple[int, ...]:
-    nums: list[int] = []
-    for part in ver.split("."):
-        m = re.match(r"^(\d+)", part)
-        if not m:
-            break
-        nums.append(int(m.group(1)))
-    return tuple(nums)
+    key = _ver_key(ver)
+    return key[3] if key is not None else ()
+
+
+def _cmp_key(key: tuple) -> tuple:
+    return key[:3]
 
 
 def _compare(installed: str, op: str, target: str) -> bool:
-    a, b = _ver_tuple(installed), _ver_tuple(target)
-    n = max(len(a), len(b))
-    a = a + (0,) * (n - len(a))
-    b = b + (0,) * (n - len(b))
+    ka, kb = _ver_key(installed), _ver_key(target)
+    if ka is None or kb is None:
+        return False
+    a, b = _cmp_key(ka), _cmp_key(kb)
+    if op == "~=":
+        rel = kb[3]
+        if len(rel) < 2:
+            return False
+        prefix = list(rel[:-1])
+        prefix[-1] += 1
+        upper_ver = ".".join(str(x) for x in prefix)
+        ku = _ver_key(upper_ver)
+        assert ku is not None
+        return a >= b and a < _cmp_key(ku)
     return {
         "==": a == b,
         "!=": a != b,
@@ -52,19 +103,24 @@ def _compare(installed: str, op: str, target: str) -> bool:
     }[op]
 
 
-def _satisfies(installed: str, spec: str) -> bool:
+def _satisfies_detail(installed: str, spec: str) -> tuple[bool, str | None]:
     if not spec.strip():
-        return True
+        return True, None
     for clause in spec.split(","):
         clause = clause.strip()
         if not clause:
             continue
         m = _CLAUSE_RE.match(clause)
         if not m:
-            continue
+            return False, f"无法解析的版本约束: {clause!r}"
         if not _compare(installed, m.group(1), m.group(2)):
-            return False
-    return True
+            return False, f"版本不匹配（需要 {spec}，当前 {installed}）"
+    return True, None
+
+
+def _satisfies(installed: str, spec: str) -> bool:
+    ok, _ = _satisfies_detail(installed, spec)
+    return ok
 
 
 def parse_requirements(path: Path = REQUIREMENTS_FILE) -> list[tuple[str, str]]:
@@ -90,8 +146,9 @@ def check_environment(requirements_path: Path = REQUIREMENTS_FILE) -> dict:
         try:
             installed = importlib_metadata.version(pkg_name)
             entry["installed"] = installed
-            if not _satisfies(installed, spec):
-                entry["error"] = f"版本不匹配（需要 {spec}，当前 {installed}）"
+            ok_ver, err_msg = _satisfies_detail(installed, spec)
+            if not ok_ver:
+                entry["error"] = err_msg
             else:
                 mod_name = IMPORT_MAP.get(pkg_name)
                 if mod_name:

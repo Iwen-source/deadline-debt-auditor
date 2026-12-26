@@ -1,6 +1,7 @@
 """Resilience4j 提取：retry / timelimiter 配置（含 base-config）与 @Retry / @TimeLimiter 注解挂载。"""
 from __future__ import annotations
 
+import math
 import re
 from copy import deepcopy
 
@@ -12,7 +13,18 @@ from ..model import Edge, Evidence, RetryPolicy, SourceKind, TimeValue, Unresolv
 from ..units import UnitError, parse_duration
 from . import register_extractor, resolve_bool, resolve_count, resolve_time
 
-ASYNC_RETURNS = ("CompletableFuture", "CompletionStage", "Mono", "Flux", "Future")
+ASYNC_RETURNS = frozenset({"CompletableFuture", "CompletionStage", "Mono", "Flux", "Single", "Maybe", "Flowable"})
+
+
+def _is_async_return(return_type: str) -> bool:
+    rt = (return_type or "").strip()
+    if not rt:
+        return False
+    base = re.sub(r"<.*>", "", rt).strip()
+    if base.endswith("[]"):
+        return False
+    simple = base.rsplit(".", 1)[-1].strip()
+    return simple in ASYNC_RETURNS
 
 
 @register_extractor("resilience4j")
@@ -24,13 +36,18 @@ def extract_resilience4j(ctx: ScanContext) -> None:
         feign_edges = {e.request_scope or e.client_name: e for e in clients}
 
         covered: dict[str, set[str]] = {}
+        visible = ctx.java_index.visible_types(svc.module)
         for jf in svc.java(ctx.root):
             consts = _file_string_consts(jf)
             for t in jf.types():
-                if t.type_kind != "class":
+                if t.type_kind not in ("class", "interface", "record"):
                     continue
-                fields = ctx.java_index.receiver_fields(jf, t, ctx.java_index.visible_types(svc.module))
-                methods_by_name = {m.name: m for m in t.members if m.kind == "method"}
+                is_feign_iface = t.type_kind == "interface" and ann(t, "FeignClient") is not None
+                fields = ctx.java_index.receiver_fields(jf, t, visible) if not is_feign_iface else {}
+                methods_by_name: dict[str, list[Member]] = {}
+                for m_item in t.members:
+                    if m_item.kind == "method":
+                        methods_by_name.setdefault(m_item.name, []).append(m_item)
                 cls_retry = ann(t, "Retry")
                 cls_tl = ann(t, "TimeLimiter")
 
@@ -44,14 +61,26 @@ def extract_resilience4j(ctx: ScanContext) -> None:
 
                     # 本类自调用不会再次经过 Spring 代理，跨类嵌套目前无法证明。
                     body = jf.body_text(m, "ns")
-                    for helper in methods_by_name.values():
-                        if helper.name != m.name and (ann(helper, "Retry") or ann(helper, "TimeLimiter")) and re.search(
-                            rf"(?<![\w.])(?:this\s*\.\s*)?{re.escape(helper.name)}\s*\(", body
-                        ):
-                            ev = ctx.ev(Evidence(jf.rel, m.line, f"{t.name}.{m.name}", helper.name))
-                            ctx.unresolved.append(Unresolved("BLINDSPOT", f"{t.name}#{m.name} 自调用带切面注解的方法 {helper.name}，代理与嵌套作用域需运行时核对", [ev]))
+                    if body:
+                        for h_name, h_list in methods_by_name.items():
+                            if h_name != m.name and any(ann(h, "Retry") or ann(h, "TimeLimiter") for h in h_list) and re.search(
+                                rf"(?<![\w.])(?:this\s*\.\s*)?{re.escape(h_name)}\s*\(", body
+                            ):
+                                ev = ctx.ev(Evidence(jf.rel, m.line, f"{t.name}.{m.name}", h_name))
+                                ctx.unresolved.append(Unresolved("BLINDSPOT", f"{t.name}#{m.name} 自调用带切面注解的方法 {h_name}，代理与嵌套作用域需运行时核对", [ev]))
 
-                    called_clients = _find_called_feign_clients(jf, m, fields, feign_edges, methods_by_name, ctx.java_index, t)
+                    if is_feign_iface:
+                        direct_edge = feign_edges.get(jf.qualified_name(t)) or feign_edges.get(t.name)
+                        if direct_edge is not None:
+                            ep_labels = [
+                                ep.label for ep in direct_edge.endpoints
+                                if ep.evidence and ep.evidence.key.endswith(f".{m.name}")
+                            ]
+                            called_clients = {direct_edge.id: (direct_edge, ep_labels)}
+                        else:
+                            called_clients = {}
+                    else:
+                        called_clients = _find_called_feign_clients(jf, m, fields, feign_edges, methods_by_name, ctx.java_index, t)
                     # 每个入口方法是独立候选作用域；只有同一作用域上的策略才可能嵌套。
                     scoped = {}
                     for base_edge, labels in called_clients.values():
@@ -69,7 +98,7 @@ def extract_resilience4j(ctx: ScanContext) -> None:
 
                     if ra:
                         ev = ctx.ev(Evidence(jf.rel, ra.line, f"@Retry({t.name}.{m.name})", ra.raw))
-                        rname = _resolve_ann_name(ra.args, consts)
+                        rname = _resolve_ann_name(ra.args, consts, ctx.java_index, jf, t, visible)
                         if not rname:
                             ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"@Retry name 非常量: {ev.loc}", [ev]))
                         elif not called_clients:
@@ -97,8 +126,8 @@ def extract_resilience4j(ctx: ScanContext) -> None:
 
                     if ta:
                         ev = ctx.ev(Evidence(jf.rel, ta.line, f"@TimeLimiter({t.name}.{m.name})", ta.raw))
-                        tname = _resolve_ann_name(ta.args, consts)
-                        is_async = any(ar in m.return_type for ar in ASYNC_RETURNS)
+                        tname = _resolve_ann_name(ta.args, consts, ctx.java_index, jf, t, visible)
+                        is_async = _is_async_return(m.return_type)
                         reason = "" if is_async else f"方法 {t.name}#{m.name} 返回同步类型 {m.return_type or 'void'}"
                         tv = _get_or_default_tl(ctx, tl_map, tname, ev) if tname else TimeValue(
                             Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev]
@@ -166,36 +195,51 @@ def _build_retry_policies(ctx: ScanContext, svc: Service) -> dict[str, RetryPoli
 
         exp = resolve_bool(exp_res, False)
         jit = resolve_bool(jit_res, False)
-        mult = float(mult_res.value) if (mult_res and _is_float(mult_res.value)) else float(
+        mult_val = _parse_finite_float(mult_res.value) if mult_res else None
+        jfac_val = _parse_finite_float(jfac_res.value) if jfac_res else None
+        mult = mult_val if (mult_val is not None and mult_val > 0) else float(
             defaults.raw("resilience4j.retry.exponential-backoff-multiplier")
         )
-        jfac = float(jfac_res.value) if (jfac_res and _is_float(jfac_res.value)) else float(
+        jfac = jfac_val if (jfac_val is not None and 0.0 <= jfac_val < 1.0) else float(
             defaults.raw("resilience4j.retry.randomized-wait-factor")
         )
         unknown_factor = False
-        for enabled, explicit, default_id in (
-            (exp, mult_res, "resilience4j.retry.exponential-backoff-multiplier"),
-            (jit, jfac_res, "resilience4j.retry.randomized-wait-factor"),
-        ):
-            if enabled and explicit is None:
-                evs.append(ctx.ev(defaults.evidence(default_id)))
-                if defaults.table()[default_id]["status"] != "corroborated":
+        if exp:
+            if mult_res is None:
+                evs.append(ctx.ev(defaults.evidence("resilience4j.retry.exponential-backoff-multiplier")))
+                if defaults.table()["resilience4j.retry.exponential-backoff-multiplier"]["status"] != "corroborated":
                     unknown_factor = True
-                    ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"Resilience4j 默认倍率未核实: {default_id}", [evs[-1]]))
-            elif enabled and not _is_float(explicit.value):
+                    ctx.unresolved.append(Unresolved("DYNAMIC_CODE", "Resilience4j 默认倍率未核实: resilience4j.retry.exponential-backoff-multiplier", [evs[-1]], svc.node_id))
+            elif mult_val is None or mult_val <= 0:
                 unknown_factor = True
-                ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"Resilience4j 退避倍率无法求值: {explicit.value}", [explicit.evidence]))
+                m_ev = ctx.ev(mult_res.evidence)
+                ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"Resilience4j 指数退避倍率非法或无法求值: {mult_res.value}", [m_ev], svc.node_id))
+        if jit:
+            if jfac_res is None:
+                evs.append(ctx.ev(defaults.evidence("resilience4j.retry.randomized-wait-factor")))
+                if defaults.table()["resilience4j.retry.randomized-wait-factor"]["status"] != "corroborated":
+                    unknown_factor = True
+                    ctx.unresolved.append(Unresolved("DYNAMIC_CODE", "Resilience4j 默认抖动因子未核实: resilience4j.retry.randomized-wait-factor", [evs[-1]], svc.node_id))
+            elif jfac_val is None or not (0.0 <= jfac_val < 1.0):
+                unknown_factor = True
+                j_ev = ctx.ev(jfac_res.evidence)
+                ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"Resilience4j 抖动因子非法（需在 [0, 1)）: {jfac_res.value}", [j_ev], svc.node_id))
         maxw = float("inf")
         if maxw_res:
             try:
-                maxw, _ = parse_duration(maxw_res.value)
+                parsed_maxw, _ = parse_duration(maxw_res.value)
+                if not math.isfinite(parsed_maxw) or parsed_maxw < 0:
+                    raise UnitError(f"非法退避上限: {maxw_res.value!r}")
+                maxw = parsed_maxw
             except UnitError as err:
+                unknown_factor = True
                 mw_ev = ctx.ev(maxw_res.evidence)
                 ctx.unresolved.append(
                     Unresolved(
                         "UNIT_ERROR",
                         f"Resilience4j exponential-max-wait-duration 解析失败 ({err})",
                         [mw_ev],
+                        svc.node_id,
                     )
                 )
 
@@ -203,10 +247,17 @@ def _build_retry_policies(ctx: ScanContext, svc: Service) -> dict[str, RetryPoli
         backoffs: list[Interval] = []
         for k in range(cnt):
             base = wd_tv.interval
-            factor = (mult ** k if exp else 1.0) * (1.0 + jfac if jit else 1.0)
-            b = Interval.unknown() if unknown_factor else base.mul(Interval.exact(factor))
-            if maxw < float("inf"):
-                b = b.min(Interval.exact(maxw * (1.0 + jfac if jit else 1.0)))
+            if unknown_factor:
+                b = Interval.unknown()
+            else:
+                exp_mul = (mult ** k) if exp else 1.0
+                if jit:
+                    factor_iv = Interval(max(0.0, 1.0 - jfac) * exp_mul, (1.0 + jfac) * exp_mul)
+                else:
+                    factor_iv = Interval.exact(exp_mul)
+                b = base.mul(factor_iv)
+                if maxw < float("inf"):
+                    b = b.min(Interval.exact(maxw))
             backoffs.append(b)
 
         out[name] = RetryPolicy(
@@ -275,10 +326,21 @@ def _file_string_consts(jf: JavaFile) -> dict[str, str]:
     return out
 
 
-def _resolve_ann_name(args: dict[str, str], consts: dict[str, str]) -> str | None:
+def _resolve_ann_name(
+    args: dict[str, str],
+    consts: dict[str, str],
+    index=None,
+    jf: JavaFile | None = None,
+    owner: Member | None = None,
+    visible: dict | None = None,
+) -> str | None:
     raw = args.get("name") or args.get("value")
     if not raw:
         return None
+    if index is not None and jf is not None and owner is not None and visible is not None:
+        resolved = index.string_constant(jf, raw, visible, jf.qualified_name(owner))
+        if resolved is not None:
+            return resolved
     lit = literal(raw)
     if lit is not None:
         return lit
@@ -291,16 +353,16 @@ def _find_called_feign_clients(
     m: Member,
     fields: dict,
     feign_edges: dict[str, Edge],
-    methods_by_name: dict[str, Member],
+    methods_by_name: dict[str, list[Member]],
     index,
     owner: Member,
 ) -> dict[str, tuple[Edge, list[str]]]:
-    """用同一类型索引绑定调用，保留一层本类辅助方法的已有覆盖。"""
+    """用同一类型索引绑定调用，保留一层本类辅助方法的已有覆盖（支持重载方法）。"""
     methods = [m]
     for call in re.finditer(r"(?<![.\w])([A-Za-z_]\w*)\s*\(", jf.body_text(m, "ns")):
-        helper = methods_by_name.get(call.group(1))
-        if helper and helper is not m and helper not in methods:
-            methods.append(helper)
+        for helper in methods_by_name.get(call.group(1), ()):
+            if helper is not m and helper not in methods:
+                methods.append(helper)
     hit = {}
     for method in methods:
         for fqcn, name, field_ev, call_ev in index.method_calls(jf, owner, method, fields):
@@ -316,9 +378,13 @@ def _find_called_feign_clients(
     return hit
 
 
-def _is_float(s: str) -> bool:
+def _parse_finite_float(s: str) -> float | None:
     try:
-        float(s)
-        return True
+        v = float(s)
+        return v if math.isfinite(v) else None
     except ValueError:
-        return False
+        return None
+
+
+def _is_float(s: str) -> bool:
+    return _parse_finite_float(s) is not None

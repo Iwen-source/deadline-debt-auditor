@@ -85,6 +85,7 @@ class RetryPolicy:
     order: int = 50                     # 嵌套顺序：小 = 外层
     conditions: list[str] = field(default_factory=list)
     backoff_applicable: bool = True     # False 表示机制本身无退避配置项（如 LoadBalancer / Ribbon）
+    shared_deadline: TimeValue | None = None  # 仅约束本层及内层重试的共享预算（如 axios-retry shouldResetTimeout=false）
 
     def applies(self, mc: str, edge_methods: set[str | None]) -> bool:
         """该机制在方法类 mc 下是否会重试。"""
@@ -106,13 +107,16 @@ class RetryPolicy:
         return bool(cands & allowed)
 
     def to_json(self) -> dict:
-        return {"mechanism": self.mechanism, "attempts": self.attempts.to_json(),
-                "backoff_ms": [b.to_json() for b in self.backoff_ms], "jitter": self.jitter,
-                "exponential": self.exponential,
-                "applies_to_methods": sorted(self.applies_to_methods) if self.applies_to_methods is not None else None,
-                "confidence": self.confidence, "source": self.source.value,
-                "endpoints": self.endpoints, "conditions": list(self.conditions),
-                "evidence": [e.id for e in self.evidence]}
+        d = {"mechanism": self.mechanism, "attempts": self.attempts.to_json(),
+             "backoff_ms": [b.to_json() for b in self.backoff_ms], "jitter": self.jitter,
+             "exponential": self.exponential,
+             "applies_to_methods": sorted(self.applies_to_methods) if self.applies_to_methods is not None else None,
+             "confidence": self.confidence, "source": self.source.value,
+             "endpoints": self.endpoints, "conditions": list(self.conditions),
+             "evidence": [e.id for e in self.evidence]}
+        if self.shared_deadline is not None:
+            d["shared_deadline"] = self.shared_deadline.to_json()
+        return d
 
 
 @dataclass

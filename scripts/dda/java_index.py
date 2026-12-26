@@ -129,21 +129,48 @@ class JavaIndex:
         ast = self.type_ast(jf, member)
         if ast is None:
             return {}
+        result = {}
+        # Java record 主构造参数即隐式注入字段
+        if ast.type == "record_declaration":
+            rec_params = ast.child_by_field_name("parameters")
+            if rec_params is not None:
+                for p in rec_params.named_children:
+                    if p.type != "formal_parameter":
+                        continue
+                    pname = self.text(p.child_by_field_name("name"))
+                    ptype = self.text(p.child_by_field_name("type"))
+                    resolved = self.resolve(jf, ptype, visible)
+                    if resolved and pname:
+                        ev = Evidence(jf.rel, p.start_point.row + 1, f"injected {pname}", self.text(p))
+                        result[pname] = (resolved, ev)
         body = ast.child_by_field_name("body")
+        if body is None:
+            return result
         constructors = [n for n in body.named_children if n.type == "constructor_declaration"]
         constructors = [n for n in constructors if len(constructors) == 1 or re.search(r"@(Autowired|Inject)\b", self.text(n))]
+        setters = [
+            n for n in body.named_children
+            if n.type == "method_declaration" and re.search(r"@(Autowired|Inject|Resource)\b", self.text(n))
+        ]
         assignments = set()
-        for ctor in constructors:
+        for callable_node in [*constructors, *setters]:
+            params_node = callable_node.child_by_field_name("parameters")
+            if params_node is None:
+                continue
             params = {self.text(p.child_by_field_name("name")): self.text(p.child_by_field_name("type"))
-                      for p in ctor.child_by_field_name("parameters").named_children if p.type == "formal_parameter"}
-            for n in descendants(ctor):
+                      for p in params_node.named_children if p.type == "formal_parameter"}
+            for n in descendants(callable_node):
                 if n.type != "assignment_expression":
                     continue
                 left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
                 left_name = self.text(left)
-                if left_name.startswith("this.") and self.text(right) in params:
-                    assignments.add((left_name[5:], self.resolve(jf, params[self.text(right)], visible)))
-        result = {}
+                right_name = self.text(right)
+                if right_name not in params:
+                    continue
+                if left_name.startswith("this."):
+                    assignments.add((left_name[5:], self.resolve(jf, params[right_name], visible)))
+                elif left is not None and left.type == "identifier" and left_name not in params:
+                    assignments.add((left_name, self.resolve(jf, params[right_name], visible)))
         lombok = bool(ann(member, "RequiredArgsConstructor") or ann(member, "AllArgsConstructor"))
         for field in body.named_children:
             if field.type != "field_declaration":
@@ -153,10 +180,16 @@ class JavaIndex:
             if not resolved:
                 continue
             raw = self.text(field)
+            mod_node = next((c for c in field.named_children if c.type == "modifiers"), None)
+            mod_tokens = set(re.findall(r"\b[a-z]+\b", self.text(mod_node))) if mod_node else set()
+            is_static = "static" in mod_tokens
+            is_instance_final = "final" in mod_tokens and not is_static
             injectable = bool(re.search(r"@(Autowired|Resource|Inject)\b", raw))
             for var in [n for n in field.named_children if n.type == "variable_declarator"]:
                 name = self.text(var.child_by_field_name("name"))
-                if injectable or (name, resolved) in assignments or (lombok and ("final" in raw or ann(member, "AllArgsConstructor"))):
+                if injectable or (name, resolved) in assignments or (
+                    lombok and not is_static and (is_instance_final or ann(member, "AllArgsConstructor"))
+                ):
                     ev = Evidence(jf.rel, field.start_point.row+1, f"injected {name}", raw)
                     result[name] = (resolved, ev)
         return result
@@ -201,16 +234,23 @@ class JavaIndex:
                 for annotation in member.annotations:
                     annotations.extend(self.enable_annotations(jf, annotation, visible))
                 for enable, args in annotations:
-                    if self._registration_matches(jf, fqcn, visible, args):
+                    if self._registration_matches(jf, fqcn, visible, args, owner=jf.qualified_name(member)):
                         result.append(Evidence(jf.rel, enable.line, "EnableFeignClients", enable.raw))
         return result
 
-    def _registration_matches(self, jf, fqcn, visible, args):
+    def _registration_matches(self, jf, fqcn, visible, args, owner: str | None = None):
         if "clients" in args:
             names = re.findall(r"([\w.]+)\s*\.class", args["clients"])
             hit = any(self.resolve(jf, name, visible) == fqcn for name in names)
         else:
-            packages = re.findall(r'["\']([^"\']+)["\']', args.get("basePackages", args.get("value", "")))
+            raw_pkgs = (args.get("basePackages") or args.get("value") or "").strip()
+            if raw_pkgs.startswith("{") and raw_pkgs.endswith("}"):
+                raw_pkgs = raw_pkgs[1:-1]
+            packages: list[str] = []
+            for item in split_top(raw_pkgs, ",") if raw_pkgs else []:
+                val = self.string_constant(jf, item, visible, owner=owner)
+                if val:
+                    packages.append(val)
             if "basePackageClasses" in args:
                 for name in re.findall(r"([\w.]+)\s*\.class", args["basePackageClasses"]):
                     resolved = self.resolve(jf, name, visible)
