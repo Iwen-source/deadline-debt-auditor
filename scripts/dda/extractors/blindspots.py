@@ -58,19 +58,6 @@ def extract_blindspots(ctx: ScanContext) -> None:
                 f'{svc.name}: 使用 Spring Cloud Config Server，远程生效配置需导出快照核对',
                 [ev], svc.node_id,
             ))
-        # 本地 spring.config.import（file:/classpath: 等）内容未纳入合并，
-        # 不得静默忽略：留痕并降级完整度，提示用 --extra-config 提供。
-        for value in imports:
-            raw_val = value.value.strip()
-            if 'nacos:' in raw_val or 'configserver:' in raw_val:
-                continue
-            ev = ctx.ev(value.evidence)
-            ctx.unresolved.append(Unresolved(
-                "BLINDSPOT",
-                f"{svc.name}: 本地 spring.config.import={raw_val} 的内容未纳入配置合并，"
-                "请通过 --extra-config 提供该文件后复核",
-                [ev], svc.node_id,
-            ))
 
         # 2) Sentinel 依赖提示
         maven = getattr(ctx.java_index, "maven", None) if ctx.java_index is not None else None

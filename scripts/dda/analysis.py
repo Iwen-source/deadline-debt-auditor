@@ -39,9 +39,7 @@ def chain_analysis_gaps(ctx: ScanContext, chain: Chain, *, dimensions: frozenset
     gaps = [*chain.analysis_gaps,
             *(gap for edge_id in chain.edges
               for gap in edge_analysis_gaps(ctx.graph.edges[edge_id], dimensions=dimensions))]
-    # 环路/深度截断只影响预算完整性；拓扑事实本身（如 CALL_CYCLE，dimensions 为空）
-    # 的确定性不因截断标记而降级，否则环路永远失去 gate 资格。
-    if dimensions and (chain.truncated_cycle or chain.truncated_depth):
+    if chain.truncated_cycle or chain.truncated_depth:
         gaps.append("候选调用链被环路或深度限制截断")
     affected = set(chain.edges) | set(chain.nodes)
     for node_id in chain.nodes:

@@ -22,11 +22,9 @@ MAPPING_METHODS = {
     "PatchMapping": "PATCH",
 }
 TIMEUNIT_MS = {
-    "DAYS": 86400000.0,
-    "HOURS": 3600000.0,
-    "MINUTES": 60000.0,
-    "SECONDS": 1000.0,
     "MILLISECONDS": 1.0,
+    "SECONDS": 1000.0,
+    "MINUTES": 60000.0,
     "MICROSECONDS": 1e-3,
     "NANOSECONDS": 1e-6,
 }
@@ -76,7 +74,7 @@ def extract_feign(ctx: ScanContext) -> None:
                     binding = "UNKNOWN"
                     gaps = [*gaps, f"Feign {key} 表达式无法静态求值"]
             callee = ensure_target_node(ctx, None if raw_url or dynamic_url else raw_name, raw_url, ev)
-            endpoints, idem_evs = _extract_endpoints(ctx, jf, t, base_path, markers, java_index, visible)
+            endpoints, idem_evs = _extract_endpoints(ctx, jf, t, base_path, markers)
 
             # YAML 配置：contextId -> name -> default
             conn_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "connect-timeout")
@@ -115,14 +113,14 @@ def extract_feign(ctx: ScanContext) -> None:
 
             edge_id = f"{svc.node_id}->{callee}:{jf.qualified_name(t)}"
             if conn_res is not None:
-                conn_tv = resolve_time(ctx, conn_res, "int_ms", owner_id=edge_id, zero="unbounded")
+                conn_tv = resolve_time(ctx, conn_res, "int_ms", owner_id=edge_id)
             elif bean_opt is not None:
                 conn_tv = bean_opt[0]
             else:
                 conn_tv = resolve_time(ctx, None, "int_ms", default_id="feign.options.connect", owner_id=edge_id)
 
             if read_res is not None:
-                read_tv = resolve_time(ctx, read_res, "int_ms", owner_id=edge_id, zero="unbounded")
+                read_tv = resolve_time(ctx, read_res, "int_ms", owner_id=edge_id)
             elif bean_opt is not None:
                 read_tv = bean_opt[1]
             else:
@@ -203,11 +201,9 @@ def _first_client_prop(ctx: ScanContext, svc: Service, names: list[str | None], 
     return None
 
 
-def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str, markers: list[str],
-                       java_index=None, visible: dict | None = None, _seen: frozenset = frozenset()):
+def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str, markers: list[str]):
     eps: list[Endpoint] = []
     idem_evs: list[Evidence] = []
-    own_methods = {m.name for m in t.members if m.kind == "method"}
     # 检查项目内或接口头幂等标记
     for m in t.members:
         if m.kind != "method":
@@ -241,33 +237,6 @@ def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str
             for hm in (http_methods or [None]):
                 eps.append(Endpoint(hm, full_path, ev, idempotency_evidence=method_idem_evs))
             idem_evs.extend(method_idem_evs)
-    # 父接口方法同样是 Feign Endpoint（子接口同名方法覆盖父接口）
-    if java_index is not None and visible is not None:
-        ext = re.search(r"\bextends\s+([^{]+?)(?:\bimplements\b|$)", t.header or "")
-        if ext:
-            for raw_name in split_top(ext.group(1)):
-                parent_name = re.sub(r"<.*>", "", raw_name).strip()
-                if not parent_name:
-                    continue
-                fqcn = java_index.resolve(jf, parent_name, visible)
-                if fqcn is None or fqcn in _seen or fqcn not in visible:
-                    if fqcn is None:
-                        ctx.unresolved.append(Unresolved(
-                            "BLINDSPOT",
-                            f"{t.name} 的父接口 {parent_name} 无法唯一解析，其方法未纳入 Endpoint",
-                            [ctx.ev(Evidence(jf.rel, t.line, f"extends {parent_name}", t.header))],
-                        ))
-                    continue
-                _mod, parent_jf, parent_t = visible[fqcn][0]
-                parent_eps, parent_idem = _extract_endpoints(
-                    ctx, parent_jf, parent_t, base_path, markers,
-                    java_index, visible, _seen | {fqcn},
-                )
-                for ep in parent_eps:
-                    method_name = ep.evidence.key.rsplit(".", 1)[-1] if ep.evidence else ""
-                    if method_name not in own_methods:
-                        eps.append(ep)
-                idem_evs.extend(parent_idem)
     return eps, idem_evs
 
 
@@ -355,18 +324,10 @@ def _eval_num(expr: str) -> float | None:
 
 
 def _unit_mul(expr: str) -> float | None:
-    # 全词匹配：MICROSECONDS/NANOSECONDS 不得被子串 SECONDS 误命中（曾放大 10^6 倍）。
     for k, mul in TIMEUNIT_MS.items():
-        if re.search(rf"\b{k}\b", expr):
+        if k in expr:
             return mul
     return None
-
-
-def _options_tv(ms: float, ev: Evidence) -> TimeValue:
-    # Request.Options 0 与配置 0 同语义：底层连接 0 表示不设超时，不得按 0ms。
-    if ms == 0:
-        return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "0 表示不设超时")
-    return TimeValue(Interval.exact(ms, (ev.id,)), SourceKind.CODE_LITERAL, [ev])
 
 
 def _parse_options_args(ctx: ScanContext, args: list[str], ev: Evidence):
@@ -376,11 +337,13 @@ def _parse_options_args(ctx: ScanContext, args: list[str], ev: Evidence):
     if len(args) == 2:
         c, r = _eval_num(args[0]), _eval_num(args[1])
         if c is not None and r is not None:
-            return _options_tv(c, ev), _options_tv(r, ev)
+            return (TimeValue(Interval.exact(c, (ev.id,)), SourceKind.CODE_LITERAL, [ev]),
+                    TimeValue(Interval.exact(r, (ev.id,)), SourceKind.CODE_LITERAL, [ev]))
     if len(args) >= 4:
         c, cu, r, ru = _eval_num(args[0]), _unit_mul(args[1]), _eval_num(args[2]), _unit_mul(args[3])
         if c is not None and cu and r is not None and ru:
-            return _options_tv(c * cu, ev), _options_tv(r * ru, ev)
+            return (TimeValue(Interval.exact(c * cu, (ev.id,)), SourceKind.CODE_LITERAL, [ev]),
+                    TimeValue(Interval.exact(r * ru, (ev.id,)), SourceKind.CODE_LITERAL, [ev]))
     ctx.unresolved.append(Unresolved("DYNAMIC_CODE", f"Request.Options 参数非常量: {ev.raw}", [ev]))
     unk = TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev])
     return unk, unk

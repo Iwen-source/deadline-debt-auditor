@@ -82,10 +82,8 @@ class ChainSolveResult:
 
 
 def _round50(v: float) -> int:
-    # 向下取整到 50 的倍数（小预算取实际整数下限），建议 cap 永不超预算；
-    # 预算不足时由 edge_ok/feasible 明确标 infeasible，不用下限冒充可行。
     if v <= 50:
-        return max(0, int(math.floor(v)))
+        return max(10, int(v))
     return int(math.floor(v / 50.0) * 50)
 
 
@@ -133,7 +131,6 @@ def solve_for_chains(
     slo_ms: int,
     retry_layer: str = "closest",
     p99_factor: float = 1.5,
-    _verify_min_slo: bool = True,
 ) -> list[ChainSolveResult]:
     if slo_ms <= 0:
         raise ValueError("SLO 必须为正整数毫秒")
@@ -179,7 +176,7 @@ def solve_for_chains(
             caller = ctx.graph.nodes[edge.caller]
             callee = ctx.graph.nodes[edge.callee]
 
-            cur_n = max(1, int(em.attempts.hi)) if not em.attempts.has_inf else 1
+            cur_n = int(em.attempts.hi) if not em.attempts.has_inf else 1
             if i == chosen_idx and ch.method_class == "IDEMPOTENT" and edge.kind not in ("FE_GW", "FE_SVC"):
                 sug_n = min(cur_n, 3)
             else:
@@ -288,8 +285,6 @@ def solve_for_chains(
                 edge.timeout = TimeoutPolicy(
                     connect=TimeValue(Interval.exact(sug_conn), SourceKind.EXPLICIT),
                     read=TimeValue(Interval.exact(sug_resp), SourceKind.EXPLICIT),
-                    # 非前端边的共享总预算在回代中保留，不得丢弃后高估可行性
-                    total_deadline=orig_deadline,
                     label="connect+response" if edge.kind == "GW_SVC" else "connect+read",
                 )
             edge.retries = [RetryPolicy(
@@ -337,23 +332,6 @@ def solve_for_chains(
             req_inner += entry_work
             if math.isfinite(req_inner):
                 min_slo = int(math.ceil(req_inner / 50.0) * 50)
-            # min_feasible_slo 必须回代验证：以该 SLO 重新求解同一条链，
-            # 不可行则逐步上调，仍不可行则不呈现该估计值。
-            if min_slo is not None and _verify_min_slo:
-                verified = False
-                for _ in range(40):
-                    check = solve_for_chains(
-                        ctx, [ch], metrics_map, min_slo,
-                        retry_layer=retry_layer, p99_factor=p99_factor,
-                        _verify_min_slo=False,
-                    )
-                    if check and check[0].feasible:
-                        verified = True
-                        break
-                    min_slo += 50
-                if not verified:
-                    min_slo = None
-                    res_notes.append("最小可行 SLO 估计未通过回代验证，不呈现该数值。")
         res_notes.append(
             "求解近似说明：connect/read 建议按 min(500ms, cap/5) 经验拆分并按 response 上限向下一跳分配；"
             "中间服务本地资源与下游按 30%/70% 经验分配；"

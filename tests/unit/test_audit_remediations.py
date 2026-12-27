@@ -629,10 +629,9 @@ def test_p1_3_chains_preserve_upstream_gaps_on_truncation_and_nested_regex_path(
     chains, _ = build_chains(g)
     idem_chains = [c for c in chains if c.method_class == IDEMPOTENT]
     assert idem_chains
-    # 第二阶段 P1-2：方法类只约束入口边，GET 入口触发的 POST 下游边必须计入
-    # （旧行为在此截断、整条丢失下游写重试）；上游 gw 多路由歧义缺口仍须保留。
+    # IDEMPOTENT 在 ord->prod 处截断，但上游 gw 处的多路由歧义缺口必须保留
     for c in idem_chains:
-        assert c.edges[-1] == "e_post"
+        assert c.edges[-1] in ("e_r1", "e_r2")
         assert any("多个网关路由" in gap for gap in c.analysis_gaps)
 
 

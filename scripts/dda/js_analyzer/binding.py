@@ -371,7 +371,6 @@ class RequestBinder:
         )
         st.records[key] = edge
         st.record_instances[key] = inst
-        st.record_snapshots[key] = (inst.config.get("timeout"), len(inst.retries))
 
     def build_stats(self) -> dict[str, int]:
         records = self.state.records

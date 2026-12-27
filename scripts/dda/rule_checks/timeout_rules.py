@@ -1,7 +1,6 @@
 """超时与预算类规则：BUDGET_OVERFLOW、UNBOUNDED_WAIT、TimeLimiter、单位误配与建连/响应失衡。"""
 from __future__ import annotations
 
-from ..calculator import edge_caps
 from ..graph import ScanContext
 from ..interval import compare_exceeds
 from ..model import Chain, ChainMetrics, Evidence, Finding, SourceKind
@@ -88,12 +87,6 @@ def check_unbounded_wait(ctx: ScanContext, chains: list[Chain], metrics_map: dic
                     cand_desc = f"{int(cand)}ms" if isinstance(cand, (int, float)) else "无上限"
                     unverified_parts.append(f"{label}=UNKNOWN(候选默认 {cand_desc}, {did})")
                     unverified_evs.extend(tv.evidence)
-        # 与 calculator 同口径：更小的有效上限（TimeLimiter/共享预算/extra_caps）
-        # 已盖住无上限或大默认时，实际等待有界，不报假阳性。
-        wall_cap = edge_caps(edge)[0]
-        if wall_cap.hi < max_def:
-            bad_parts = []
-            unverified_parts = []
         if bad_parts:
             out.append(
                 Finding(

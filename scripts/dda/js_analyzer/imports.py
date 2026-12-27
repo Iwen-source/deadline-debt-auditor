@@ -67,36 +67,6 @@ class ModuleLoader:
                         "IMPORT_CONFIG",
                         f"{name} 无法静态解析，路径别名待核对",
                     )
-        # Vite resolve.alias（不执行配置文件，文本级解析常见写法）
-        for name in ("vite.config.ts", "vite.config.js", "vite.config.mjs"):
-            p = st.app.path / name
-            if not (p.exists() and p.resolve().is_relative_to(st.ctx.root)):
-                continue
-            try:
-                text = p.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if "alias" not in text:
-                continue
-            found = False
-            patterns = (
-                # '@': path.resolve(__dirname, 'src') / path.join(__dirname, './src')
-                r"""['"]([^'"]+)['"]\s*:\s*path\.(?:resolve|join)\(\s*__dirname\s*,\s*['"]([^'"]+)['"]""",
-                # '@': fileURLToPath(new URL('./src', import.meta.url))
-                r"""['"]([^'"]+)['"]\s*:\s*fileURLToPath\(\s*new URL\(\s*['"]([^'"]+)['"]""",
-                # '@': './src' 或 '/src'
-                r"""['"]([^'"]+)['"]\s*:\s*['"](\.[^'"]*|/[^'"]*)['"]""",
-                # { find: '@', replacement: path.resolve(__dirname, 'src') }
-                r"""find\s*:\s*['"]([^'"]+)['"]\s*,\s*replacement\s*:\s*path\.(?:resolve|join)\(\s*__dirname\s*,\s*['"]([^'"]+)['"]""",
-            )
-            for pat in patterns:
-                for m in re.finditer(pat, text):
-                    key, target = m.group(1), m.group(2)
-                    aliases.setdefault(key, (st.app.path / target.lstrip("/")).resolve())
-                    found = True
-            if not found:
-                st.gap(None, None, "IMPORT_CONFIG",
-                       f"{name} 含 resolve.alias 但无法静态解析，路径别名待核对")
         return aliases
 
     def module(self, path: Path) -> Module:
@@ -138,15 +108,12 @@ class ModuleLoader:
             hit = next(
                 (
                     (key, val)
-                    for key, val in sorted(st.aliases.items(), key=lambda kv: -len(kv[0]))
-                    if spec == key or spec.startswith(key.rstrip("/") + "/") or spec.startswith(key)
+                    for key, val in st.aliases.items()
+                    if spec.startswith(key)
                 ),
                 None,
             )
             if hit is None:
-                if spec.startswith(("@/", "~/")):
-                    st.gap(mod, mod.tree.root_node, "UNRESOLVED_IMPORT",
-                           f"本地导入 {spec} 的路径别名无法解析")
                 return UNKNOWN
             target = Path(str(hit[1]) + "/" + spec[len(hit[0]) :])
         for p in (

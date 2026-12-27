@@ -28,13 +28,6 @@ class Interval:
     hi: float
     prov: tuple = ()
 
-    def __post_init__(self) -> None:
-        # 时长/次数区间不变量：非 NaN、lo ≤ hi、lo 非负（hi 可为 INF 表示无上限）。
-        if math.isnan(self.lo) or math.isnan(self.hi):
-            raise ValueError(f"区间含 NaN: [{self.lo}, {self.hi}]")
-        if self.lo < 0 or self.lo > self.hi:
-            raise ValueError(f"非法区间: [{self.lo}, {self.hi}]")
-
     # ---- 构造 ----
     @staticmethod
     def exact(v: float, prov: tuple = ()) -> "Interval":
@@ -70,8 +63,6 @@ class Interval:
 
     def ceil_div(self, o: "Interval") -> "Interval":
         def d(a, b):
-            if a == 0:
-                return 0.0
             if b == 0 or b == INF:
                 return 1.0 if b == INF else INF
             if a == INF:

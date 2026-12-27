@@ -34,7 +34,6 @@ class AnalysisState:
     context_gaps: list[str] = field(default_factory=list)
     records: dict[tuple[Any, ...], Edge] = field(default_factory=dict)
     record_instances: dict[tuple[Any, ...], Instance] = field(default_factory=dict)
-    record_snapshots: dict[tuple[Any, ...], tuple[Any, int]] = field(default_factory=dict)
     request_count: int = 0
     steps: int = 0
     default_instances: dict[Path, Instance] = field(default_factory=dict)

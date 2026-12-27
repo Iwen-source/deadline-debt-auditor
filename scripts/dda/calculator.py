@@ -3,16 +3,7 @@ from __future__ import annotations
 
 from .graph import Graph
 from .interval import INF, Interval
-from .model import (
-    Chain,
-    ChainMetrics,
-    Edge,
-    EdgeMetrics,
-    Node,
-    RetryPolicy,
-    SourceKind,
-    method_class,
-)
+from .model import Chain, ChainMetrics, Edge, EdgeMetrics, Node, RetryPolicy, SourceKind
 
 
 def _backoff_sum(rp: RetryPolicy, attempts: Interval) -> Interval:
@@ -112,47 +103,9 @@ def edge_cap(edge: Edge) -> tuple[Interval, list[str], list[SourceKind]]:
     return wall_cap, notes, sources
 
 
-def _variant_policies(edge: Edge, mc: str, entry_constrained: bool) -> list[RetryPolicy]:
-    """按 Endpoint 变体选择同时生效的重试策略。
-
-    同一 client 上不同接口的重试不会在同一请求里嵌套相乘：以每个 Endpoint
-    为变体（无 Endpoint 时为单一变体），只保留对该 Endpoint 生效的策略，
-    取潜在放大最大者。entry_constrained=True 时只考虑方法类与 mc 一致的
-    Endpoint（规则按方法类逐边判定时用）；False 时下游边按自身方法计入
-    （POST 入口调 GET 下游、GET 入口触发 POST 下游）。
-    """
-    labels: list[tuple[str | None, str | None]] = (
-        [(ep.label, ep.method) for ep in edge.endpoints] or [(None, None)]
-    )
-    best: list[RetryPolicy] = []
-    best_key: tuple[float, int] | None = None
-    for label, method in labels:
-        ep_mc = method_class(method) if method else None
-        if entry_constrained and ep_mc is not None and ep_mc != mc:
-            continue
-        variant_mc = ep_mc or mc
-        active = []
-        for r in edge.retries:
-            if r.endpoints and label is not None and label not in r.endpoints:
-                continue
-            if r.applies_to_methods is not None and method:
-                if method.upper() not in {m.upper() for m in r.applies_to_methods}:
-                    continue
-            elif not r.applies(variant_mc, edge.methods()):
-                continue
-            active.append(r)
-        product = 1.0
-        for r in active:
-            product *= r.attempts.hi
-        key = (product, 1 if variant_mc == mc else 0)
-        if best_key is None or key > best_key:
-            best_key = key
-            best = active
-    return best
-
-
-def active_retries(edge: Edge, mc: str, *, entry_constrained: bool = False) -> list[RetryPolicy]:
-    active = _variant_policies(edge, mc, entry_constrained)
+def active_retries(edge: Edge, mc: str) -> list[RetryPolicy]:
+    em = edge.methods()
+    active = [r for r in edge.retries if r.applies(mc, em)]
     if edge.retry_status != "KNOWN":
         # 与已识别策略并存：无法证明未知包装层不存在，不能丢掉已知层或当作 N=1。
         active.append(RetryPolicy(

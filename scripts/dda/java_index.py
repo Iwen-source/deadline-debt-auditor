@@ -39,19 +39,10 @@ class JavaIndex:
                 rel = file.relative_to(root).as_posix()
                 try:
                     source = file.read_text(encoding="utf-8")
-                except OSError as err:
+                except (OSError, UnicodeError) as err:
                     self.issues.append((rel, f"Java源码不可读: {err}"))
                     self.read_errors.setdefault(module.rel, []).append((rel, str(err)))
                     continue
-                except UnicodeDecodeError:
-                    raw_bytes = file.read_bytes()
-                    # GBK 等存量编码：容错解码并留痕，整文件跳过会漏检其中全部注解。
-                    try:
-                        source = raw_bytes.decode("gb18030")
-                        self.issues.append((rel, "Java源码非 UTF-8，已按 GB18030 容错解码，注释/字符串内容待核对"))
-                    except UnicodeDecodeError:
-                        source = raw_bytes.decode("utf-8", errors="replace")
-                        self.issues.append((rel, "Java源码编码无法识别，已替换非法字节后解析，结论待核对"))
                 jf = JavaFile(source, rel)
                 files.append(jf)
                 if parser:
@@ -271,10 +262,7 @@ class JavaIndex:
                     resolved = self.resolve(jf, name, visible)
                     if resolved:
                         packages.append(resolved.rsplit(".", 1)[0])
-            # defaultConfiguration 等参数不改变包扫描范围，缺省仍扫描注解所在包
-            if not packages and not any(
-                k in args for k in ("basePackages", "value", "basePackageClasses", "clients")
-            ):
+            if not packages and not args:
                 packages = [jf.package]
             hit = any(fqcn.startswith(package + ".") if package else "." not in fqcn for package in packages)
         return hit

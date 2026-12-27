@@ -165,17 +165,16 @@ def build_chains(
             for nid in nodes[:-1] if nid in graph.nodes
         )
         for mc in METHOD_CLASSES:
-            # 方法类只约束入口边：POST 处理器调 GET 下游、GET 入口触发 POST
-            # 下游写都是常态，下游边按自身方法计入预算，不得逐跳截断漏审。
+            # 沿路径截断到该 mc 支持的最远位置
             sub_nodes = [nodes[0]]
             sub_edges: list[str] = []
             sub_cyc = is_cyc
             note = ""
             for i, eid in enumerate(edges):
                 e = graph.edges[eid]
-                if i == 0 and not _edge_supports_mc(e, mc):
+                if not _edge_supports_mc(e, mc):
                     sub_cyc = False
-                    note = f"入口边 {e.client_name} 无 {mc} 方法，该变体不成立"
+                    note = f"边 {e.client_name} 无 {mc} 方法，路径在此终止"
                     break
                 sub_edges.append(eid)
                 sub_nodes.append(nodes[i + 1])

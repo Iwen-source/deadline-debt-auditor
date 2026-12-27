@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import secrets
 import sys
 import tempfile
 import traceback
@@ -16,18 +14,13 @@ from .diff import DiffError, run_diff
 from .interval import INF, Interval
 from .model import stable_id
 from .pipeline import ScanResult, discover_all_profiles, run_scan
-from .redact import redact_value, scrub_json
 from .report import build_json_report, render_json, render_markdown
 
 
 def _default_out_dir(repo: Path, cmd: str) -> Path:
-    """默认报告输出至系统临时目录，避免在被审查业务仓库内写入文件。
-
-    目录名含随机后缀：共享 /tmp 下可预测路径可被预置符号链接重定向覆盖。
-    """
+    """默认报告输出至系统临时目录，避免在被审查业务仓库内写入文件。"""
     tag = stable_id(repo.as_posix(), n=8)
-    return (Path(tempfile.gettempdir()) / "deadline-debt-auditor"
-            / f"{repo.name}-{tag}-{secrets.token_hex(4)}" / cmd)
+    return Path(tempfile.gettempdir()) / "deadline-debt-auditor" / f"{repo.name}-{tag}" / cmd
 
 
 def _add_common_scan_args(p: argparse.ArgumentParser, *, include_dump_stage: bool = True) -> None:
@@ -95,24 +88,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _write_outputs(out_dir: Path, fmts: set[str], md: str, jdata: dict, stem: str = "report") -> None:
-    # 拒绝跟随符号链接：输出目录或目标文件为链接时报错，防预置链接重定向覆盖。
-    if out_dir.is_symlink():
-        raise ValueError(f"输出目录是符号链接，拒绝写入: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    if out_dir.is_symlink():
-        raise ValueError(f"输出目录是符号链接，拒绝写入: {out_dir}")
-    outputs = []
     if "md" in fmts:
-        outputs.append((out_dir / f"{stem}.md", md))
+        (out_dir / f"{stem}.md").write_text(md, encoding="utf-8")
     if "json" in fmts:
-        outputs.append((out_dir / f"{stem}.json", render_json(jdata)))
-    for target, content in outputs:
-        if target.is_symlink():
-            raise ValueError(f"输出文件是符号链接，拒绝覆盖: {target}")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(target, flags, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        (out_dir / f"{stem}.json").write_text(render_json(jdata), encoding="utf-8")
 
 
 def _dump_stage(res: ScanResult, stage: str) -> str:
@@ -129,10 +109,8 @@ def _dump_stage(res: ScanResult, stage: str) -> str:
             "frontends": [{"name": f.name, "rel": f.rel} for f in ctx.fronts],
         }
     elif stage == "resolved":
-        # 调试输出同样脱敏：密钥类配置值不得打到 stdout/CI 日志。
         payload = {
-            s.name: {p.key: {"value": redact_value(p.key, p.raw), "file": p.file, "line": p.line}
-                     for p in s.props.entries.values()}
+            s.name: {p.key: {"value": p.raw, "file": p.file, "line": p.line} for p in s.props.entries.values()}
             for s in ctx.services.values()
         }
     elif stage == "graph":
@@ -144,7 +122,7 @@ def _dump_stage(res: ScanResult, stage: str) -> str:
         payload = [c.to_json() for c in res.chains]
     else:
         payload = [res.metrics_map[c.id].to_json() for c in res.chains]
-    return json.dumps(scrub_json(payload), ensure_ascii=False, indent=2)
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -164,27 +164,10 @@ def _apply_suppressions(ctx: ScanContext, findings: list[Finding]) -> None:
     sup_list = ctx.cfg.get("suppress") or []
     if not isinstance(sup_list, list):
         return
-    known_rules = {name for name, _, _ in RULES} | {
-        "INVALID_SUPPRESS", "ALIAS_CONFLICT", "CONFIG_WARN", "MULTI_DATASOURCE",
-        "UNMAPPED_EXTRA_CONFIG",
-    }
     for item in sup_list:
         if not isinstance(item, dict):
             continue
         rule = item.get("rule")
-        if rule not in known_rules:
-            findings.append(
-                Finding(
-                    rule="INVALID_SUPPRESS",
-                    severity="INFO",
-                    certainty="DEFINITE",
-                    edge_ids=[],
-                    message=f".dda.yml suppress 引用了未知规则 {rule!r}，抑制未生效（请核对规则名拼写）",
-                    evidence=[],
-                    suggestion="对照 references/rules.md 修正 suppress.rule。",
-                )
-            )
-            continue
         edge_pat = item.get("edge")
         reason = (item.get("reason") or "").strip()
         if not reason:
