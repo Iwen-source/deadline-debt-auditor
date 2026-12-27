@@ -287,7 +287,7 @@ python "<Skill安装目录>/scripts/check_env.py"
 python -m venv "<虚拟环境目录>"
 "<虚拟环境Python>" -m pip install -r "<Skill安装目录>/requirements.txt"
 "<虚拟环境Python>" "<Skill安装目录>/scripts/check_env.py"
-"<虚拟环境Python>" "<Skill安装目录>/scripts/dda.py" --version  # 输出 dda 1.4.1
+"<虚拟环境Python>" "<Skill安装目录>/scripts/dda.py" --version  # 输出 dda 1.5.0
 "<虚拟环境Python>" "<Skill安装目录>/scripts/dda.py" scan "<项目目录>" --profile prod --out "<报告目录>"
 ```
 
@@ -340,13 +340,41 @@ node tests/integration/axios_retry.mjs .dda/runtime
 
 GitHub Actions 在 Linux / Windows / macOS、Python 3.10 / 3.13 上运行测试、覆盖率统计与静态语法 lint（`ruff` + `compileall`），3.13 同时执行 Node 对照（`request_oracle.py` 与 `axios_retry.mjs`），另有 `posix-readme-smoke`（Ubuntu 原生 `bash` 逐字执行本 README 的 POSIX 命令并校验退出码）、Java 17 共享 Feign 集成（`shared-feign`）与 Resilience4j AOP 对照（`spring-aop`）任务。版本变更记录见 [CHANGELOG.md](CHANGELOG.md)，详细验证边界与脱敏实测说明见 [验证说明](references/validation.md)。测试通过仅证明这些已验证行为，不代表任意项目、框架版本或生产负载均已覆盖。
 
+## .dda.yml 项目配置
+
+业务仓库根目录可放 `.dda.yml`（或用 `--config <文件>` 指定），全部字段如下；未知字段与未知 `thresholds` 键会在报告中以 `CONFIG_WARN` 显式警告，不会静默生效。`thresholds` / `suppress` / `exclude` 属于门禁相关覆盖，报告会明确提示其已影响结论与退出码。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `exclude` | 字符串列表 | 排除的相对路径/glob，不纳入发现 |
+| `profile` | 字符串 | 默认 Spring profile（逗号分隔），`--profile` 优先 |
+| `frontend_mode` | 字符串 | 前端构建模式，默认 `production`；影响 `.env.<mode>`、`import.meta.env.PROD/DEV/MODE`、`process.env.NODE_ENV` 求值与 Vite 开发代理 |
+| `frontend_src_dirs` | 字符串列表 | 前端源码目录名，默认 `src/app/pages/api/utils` |
+| `frontend_targets` | 映射 | 前端相对 URL 前缀 → 服务名，见上文「相对地址如何关联后端」 |
+| `extra_config_map` | 映射 | 外部快照文件名 → 服务名列表，显式映射 `--extra-config` |
+| `env` | 映射 | 部署环境变量（标量值），占位符解析时优先于配置文件值（Spring 优先级） |
+| `local_ms` | 映射 | 服务名 → 本地处理耗时下限（ms） |
+| `local_ops` | 映射 | 服务名 → 资源名 → 访问次数 |
+| `p99_ms` | 映射 | 客户端/边标识 → p99 下限（ms），求解器下限约束 |
+| `thresholds.amplification` | 数值 | 重试放大告警阈值，默认 4 |
+| `thresholds.max_default_ms` | 数值 | 框架默认超时过大判定线，默认 30000 |
+| `thresholds.margin_ratio` | 数值 | 预算余量比例（<1），默认 0.1 |
+| `thresholds.max_depth` / `max_chains` | 整数 | 建链深度/链数上限，默认 10 / 500 |
+| `idempotency_markers` | 字符串列表 | 幂等候选标记（仅证据，不证明服务端去重） |
+| `suppress` | 映射列表 | 抑制规则：`{rule, reason, edge?}`，`reason` 必填非空，`edge` 可选按边/客户端过滤；未知规则名报 `INVALID_SUPPRESS` 且不生效 |
+| `resilience4j_order` | 字符串 | 切面顺序：`retry-outer`（默认）或 `timelimiter-outer` |
+
+配置优先级：命令行参数 > `.dda.yml` 的 `env`（占位符）与显式字段 > `--extra-config` 快照 > 仓内 profile 文件 > 仓内基础文件；高优先级来源的列表整表替换低优先级列表（不逐下标合并）。`spring.profiles.active/include/default/group.*` 与环境变量 `SPRING_PROFILES_ACTIVE/DEFAULT`（经 `env` 提供）均参与活动 profile 确定。
+
+常用 CLI 选项：`--format md,json` 选择输出格式；`--dump-stage resolved|graph|chains` 向 stdout 打印中间阶段（密钥值已脱敏）供调试；`--fail-on high|med|low|none` 设置阻断阈值；`--slo <ms>` 预算求解，求解证明不可行时退出码为 2、证据不足至少为 1。
+
 ## 退出码与边界
 
 | 退出码 | 含义 |
 | --- | --- |
 | 0 | 受支持范围扫描完整，且未达到警告或风险门禁条件 |
 | 1 | 存在警告、未知项、分析退化或无有效审查范围 |
-| 2 | 具备阻断依据的风险达到 `--fail-on` 阈值，或 Diff 新增/恶化的确定 SLO 超限 |
+| 2 | 具备阻断依据的风险达到 `--fail-on` 阈值、Diff 新增/恶化的确定 SLO 超限，或 `--slo` 求解证明不可行 |
 | 3 | 参数、路径或执行错误 |
 
 默认 `--fail-on high`；`--fail-on none` 不消除分析不完整的警告。接入 CI 时先保存报告、完成项目级验收，再决定哪些退出码阻断。

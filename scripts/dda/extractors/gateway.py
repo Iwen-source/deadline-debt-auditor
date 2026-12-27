@@ -14,6 +14,7 @@ GW_ROOTS = (
     "spring.cloud.gateway.server.webflux",
     "spring.cloud.gateway",
 )
+GW_MVC_ROOT = "spring.cloud.gateway.server.webmvc"
 
 
 def _pick_root(svc: Service, ctx: ScanContext) -> str:
@@ -26,13 +27,21 @@ def _pick_root(svc: Service, ctx: ScanContext) -> str:
 @register_extractor("gateway")
 def extract_gateway(ctx: ScanContext) -> None:
     for svc in ctx.gateways():
-        root = _pick_root(svc, ctx)
         ps = svc.props
+        if ps.has_prefix(GW_MVC_ROOT):
+            _extract_gateway_mvc(ctx, svc)
+            # 经典/webflux 前缀与 webmvc 共存时继续提取前者；仅 webmvc 时
+            # spring.cloud.gateway 前缀命中只是 webmvc 的父前缀，不重复提取。
+            if not (ps.has_prefix(GW_ROOTS[0]) or ps.has_prefix("spring.cloud.gateway.routes")
+                    or ps.has_prefix("spring.cloud.gateway.httpclient")
+                    or ps.has_prefix("spring.cloud.gateway.default-filters")):
+                continue
+        root = _pick_root(svc, ctx)
 
         g_conn = resolve_time(ctx, ps.get(f"{root}.httpclient.connect-timeout"), "int_ms",
-                              default_id="gateway.httpclient.connect-timeout", neg_is_unbounded=True)
+                              default_id="gateway.httpclient.connect-timeout", neg_is_unbounded=True, zero="unbounded")
         g_resp = resolve_time(ctx, ps.get(f"{root}.httpclient.response-timeout"), "duration",
-                              default_id="gateway.httpclient.response-timeout", neg_is_unbounded=True)
+                              default_id="gateway.httpclient.response-timeout", neg_is_unbounded=True, zero="unbounded")
 
         default_retries = _extract_filters_retries(ctx, svc, f"{root}.default-filters")
 
@@ -54,8 +63,8 @@ def extract_gateway(ctx: ScanContext) -> None:
             edge_id = f"{svc.node_id}->{callee}:{rid}"
             m_conn_res = ps.get(f"{rp}.metadata.connect-timeout")
             m_resp_res = ps.get(f"{rp}.metadata.response-timeout")
-            conn = resolve_time(ctx, m_conn_res, "int_ms", neg_is_unbounded=True, owner_id=edge_id) if m_conn_res else g_conn
-            resp = resolve_time(ctx, m_resp_res, "int_ms", neg_is_unbounded=True, owner_id=edge_id) if m_resp_res else g_resp
+            conn = resolve_time(ctx, m_conn_res, "int_ms", neg_is_unbounded=True, owner_id=edge_id, zero="unbounded") if m_conn_res else g_conn
+            resp = resolve_time(ctx, m_resp_res, "int_ms", neg_is_unbounded=True, owner_id=edge_id, zero="unbounded") if m_resp_res else g_resp
 
             endpoints = _extract_predicates(ctx, svc, f"{rp}.predicates")
             route_retries = list(default_retries) + _extract_filters_retries(ctx, svc, f"{rp}.filters")
@@ -79,6 +88,76 @@ def extract_gateway(ctx: ScanContext) -> None:
             ctx.graph.add_edge(edge)
             if edge.analysis_gaps:
                 ctx.unresolved.append(Unresolved("GATEWAY_PREDICATE", "; ".join(edge.analysis_gaps), evs, edge.id))
+        _route_index_gap(ctx, svc, root, idx)
+
+
+def _route_index_gap(ctx: ScanContext, svc: Service, root: str, extracted: int) -> None:
+    """routes 下标断号（如只有 routes[5]）时后续路由会被静默漏掉，必须留痕。"""
+    children = svc.props.children(f"{root}.routes")
+    indexes = sorted(int(c[1:-1]) for c in children if c.startswith("[") and c[1:-1].isdigit())
+    missing = [i for i in indexes if i >= extracted]
+    if missing:
+        ctx.unresolved.append(Unresolved(
+            "PARSE_ERROR",
+            f"{svc.name}: 网关路由下标不连续（已提取 0..{extracted - 1}，另有 routes{missing} 未提取）",
+            [], svc.node_id,
+        ))
+
+
+def _extract_gateway_mvc(ctx: ScanContext, svc: Service) -> None:
+    """Spring Cloud Gateway MVC（server.webmvc）路由提取。
+
+    路由结构与 WebFlux 近似（id/uri/predicates/filters），但 HTTP 客户端与
+    过滤器语义不同：超时只取 webmvc 显式配置，缺失按 UNKNOWN（不套用
+    WebFlux 默认值），并以 BLINDSPOT 留痕、降级完整度，绝不静默为零。
+    """
+    ps = svc.props
+    root = GW_MVC_ROOT
+    conn_res = ps.get(f"{root}.http-client.connect-timeout") or ps.get(f"{root}.httpclient.connect-timeout")
+    read_res = ps.get(f"{root}.http-client.read-timeout") or ps.get(f"{root}.httpclient.response-timeout")
+    g_conn = resolve_time(ctx, conn_res, "duration", neg_is_unbounded=True, zero="unbounded")
+    g_resp = resolve_time(ctx, read_res, "duration", neg_is_unbounded=True, zero="unbounded")
+    default_retries = _extract_filters_retries(ctx, svc, f"{root}.default-filters")
+    idx = 0
+    found = 0
+    while ps.has_prefix(f"{root}.routes[{idx}]"):
+        rp = f"{root}.routes[{idx}]"
+        idx += 1
+        uri_res = ps.get(f"{rp}.uri")
+        if uri_res is None:
+            continue
+        found += 1
+        rid_res = ps.get(f"{rp}.id")
+        rid = rid_res.value if rid_res else f"route-{idx - 1}"
+        ev = ctx.ev(uri_res.evidence)
+        uri = uri_res.value.strip()
+        target_svc = uri[5:].split("/")[0] if uri.startswith("lb://") else None
+        callee = ensure_target_node(ctx, target_svc, None if target_svc else uri, ev)
+        endpoints = _extract_predicates(ctx, svc, f"{rp}.predicates")
+        route_retries = list(default_retries) + _extract_filters_retries(ctx, svc, f"{rp}.filters")
+        gaps = _predicate_gaps(svc, f"{rp}.predicates")
+        gaps.append("Gateway MVC 路由按近似结构提取，HTTP 客户端超时与过滤器语义待运行时核对")
+        edge = Edge(
+            id=f"{svc.node_id}->{callee}:{rid}",
+            caller=svc.node_id,
+            callee=callee,
+            kind="GW_SVC",
+            client_name=rid,
+            endpoints=endpoints,
+            timeout=TimeoutPolicy(connect=g_conn, read=g_resp, label="connect+response"),
+            retries=route_retries,
+            evidence=[ev],
+            binding_evidence=[ev],
+            analysis_gaps=gaps,
+        )
+        ctx.graph.add_edge(edge)
+    _route_index_gap(ctx, svc, root, idx)
+    ctx.unresolved.append(Unresolved(
+        "BLINDSPOT",
+        f"{svc.name}: 检测到 Gateway MVC（{root}）配置，已提取 {found} 条路由；"
+        "MVC 的 HTTP 客户端超时/过滤器语义与 WebFlux 不同，未配置项按 UNKNOWN 处理",
+        [], svc.node_id,
+    ))
 
 
 def _predicate_gaps(svc: Service, prefix: str) -> list[str]:

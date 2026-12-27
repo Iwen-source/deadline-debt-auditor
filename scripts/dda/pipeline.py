@@ -131,6 +131,7 @@ def run_scan(
         raise ValueError("--slo 必须为正整数毫秒")
     skipped_links: list[str] = []
     skipped_large_files: list[str] = []
+    skipped_dirs: list[str] = []
     if config_path is not None:
         cfg_file: Path | None = config_path.resolve()
     else:
@@ -152,6 +153,7 @@ def run_scan(
         skipped_links=skipped_links,
         frontend_src_dirs=cfg.get("frontend_src_dirs"),
         skipped_large_files=skipped_large_files,
+        skipped_dirs=skipped_dirs,
     )
     from .maven import MavenIndex
     from .java_index import JavaIndex
@@ -173,6 +175,13 @@ def run_scan(
             f"跳过超大源码文件（超过单文件大小上限）: {rel_large}",
             [Evidence(rel_large, 0, "large_file", rel_large)],
             "超大生成/压缩文件未纳入静态分析，可能遗漏其中声明的调用或配置",
+        ))
+    for rel_dir in sorted(set(skipped_dirs)):
+        ctx.unresolved.append(Unresolved(
+            "SKIPPED_DIR",
+            f"跳过产物名目录（内含源码文件，未纳入分析）: {rel_dir}",
+            [Evidence(rel_dir, 0, "skipped_dir", rel_dir)],
+            "若其中为业务代码，请移出产物名目录或用 .dda.yml frontend_src_dirs/exclude 调整范围",
         ))
     ctx.java_index = JavaIndex(root, modules, maven)
     for w in cfg_warns:
@@ -206,7 +215,8 @@ def run_scan(
         ctx.degraded = ctx.degraded or deg
         probed.append((mod, ps0, act, ufiles, unres, deg))
 
-    gw_artifacts = frozenset({"spring-cloud-starter-gateway", "spring-cloud-starter-gateway-server-webflux"})
+    gw_artifacts = frozenset({"spring-cloud-starter-gateway", "spring-cloud-starter-gateway-server-webflux",
+                              "spring-cloud-starter-gateway-server-webmvc"})
     extra_map = cfg.get("extra_config_map") or {}
     for mod, ps0, act, ufiles, unres, _ in probed:
         name_res = ps0.get("spring.application.name")
@@ -380,6 +390,13 @@ def run_scan(
 
     prof_label = eff_profile or (",".join(active_seen) if active_seen else "default")
     exit_code = compute_exit_code(findings, fail_on, scan_status(ctx, chains, truncated))
+    # --slo 是门禁：求解证明不可行必须阻断（2），证据不足至少警告（1），
+    # 不得出现 SLO 不可行却 exit 0 的静默放行。
+    if solver_res:
+        if any(s.status == "INFEASIBLE" for s in solver_res):
+            exit_code = max(exit_code, 2 if fail_on.lower() != "none" else 1)
+        elif any(s.status == "INSUFFICIENT_EVIDENCE" for s in solver_res):
+            exit_code = max(exit_code, 1)
     jdata = build_json_report(
         ctx, prof_label, chains, metrics_map, findings, solver_res, exit_code, deterministic, truncated
     )

@@ -1,6 +1,7 @@
 """单位解析：Spring Duration / 毫秒整数 / 秒整数 / 次数。返回毫秒(float)或次数(int)。"""
 from __future__ import annotations
 
+import math
 import re
 
 _SUFFIX = {"ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1000.0, "m": 60000.0, "h": 3600000.0, "d": 86400000.0}
@@ -18,11 +19,17 @@ def parse_duration(raw: str) -> tuple[float, bool]:
     m = _SIMPLE.match(s)
     if m:
         num, suf = float(m.group(1)), m.group(2)
-        return num * _SUFFIX[(suf or "ms").lower()], bool(suf)
+        value = num * _SUFFIX[(suf or "ms").lower()]
+        if not math.isfinite(value):
+            raise UnitError(f"时长数值溢出: {raw!r}")
+        return value, bool(suf)
     m = _ISO.match(s)
     if m and any(m.groups()):
         d, h, mi, sec = (float(x) if x else 0.0 for x in m.groups())
-        return ((d * 24 + h) * 60 + mi) * 60000 + sec * 1000, True
+        value = ((d * 24 + h) * 60 + mi) * 60000 + sec * 1000
+        if not math.isfinite(value):
+            raise UnitError(f"时长数值溢出: {raw!r}")
+        return value, True
     raise UnitError(f"无法解析时长: {raw!r}")
 
 

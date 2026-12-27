@@ -71,9 +71,33 @@ class PropertySet:
     entries: dict = field(default_factory=dict)      # norm -> Prop
     order: list = field(default_factory=list)        # norm 插入顺序
     unresolved: list = field(default_factory=list)
+    _layer_lists: set = field(default_factory=set)   # 本层已触碰的列表前缀
+
+    def begin_layer(self) -> None:
+        """新配置层（更高优先级来源）：列表按整表替换而非逐下标合并。"""
+        self._layer_lists = set()
 
     def put(self, f: RawFact) -> None:
         n = norm_key(f.key)
+        segs = n.split(".")
+        list_at = next((i for i, s in enumerate(segs) if s.startswith("[")), None)
+        if list_at is not None:
+            prefix = ".".join(segs[:list_at])
+            if prefix not in self._layer_lists:
+                self._layer_lists.add(prefix)
+                # 高优先级层首次定义该列表：删除低优先级层的全部旧下标，
+                # 避免 routes[0] 来自 profile、routes[1] 残留 base 的拼凑配置。
+                stale = [k for k in self.entries
+                         if k == prefix or k.startswith(prefix + ".[")]
+                for k in stale:
+                    del self.entries[k]
+                    self.order.remove(k)
+        else:
+            # 标量覆盖旧列表（或反之由上面处理）：删除同前缀列表残留
+            stale = [k for k in self.entries if k.startswith(n + ".[")]
+            for k in stale:
+                del self.entries[k]
+                self.order.remove(k)
         if n not in self.entries:
             self.order.append(n)
         self.entries[n] = Prop(f.key, f.value, f.file, f.line)
@@ -174,13 +198,26 @@ class PropertySet:
             i = k
         return out, kind, "; ".join(n for n in notes if n)
 
+    def _env_lookup(self, name: str) -> str | None:
+        if name in self.env:
+            return str(self.env[name])
+        # relaxed 形式：READ_TO / read-to / readTo 视为同一环境变量名
+        target = re.sub(r"[^a-z0-9]", "", name.lower())
+        for k, v in self.env.items():
+            if re.sub(r"[^a-z0-9]", "", str(k).lower()) == target:
+                return str(v)
+        return None
+
     def _lookup(self, name: str, default: str | None, depth: int):
+        # Spring 优先级：环境变量/外部配置覆盖配置文件值。 .dda.yml env 代表
+        # 部署环境变量，必须先于文件 entries 查询，否则取到已被覆盖的旧值。
+        env_hit = self._env_lookup(name)
+        if env_hit is not None:
+            return env_hit, SourceKind.EXPLICIT, f"${{{name}}} 取自 .dda.yml env（环境变量优先于配置文件）"
         p = self.entries.get(norm_key(name))
         if p is not None:
             v, k, n = self.resolve_placeholders(p.raw, depth + 1)
             return v, k, f"${{{name}}} 取自 {p.file}:{p.line}"
-        if name in self.env:
-            return str(self.env[name]), SourceKind.EXPLICIT, f"${{{name}}} 取自 .dda.yml env"
         if default is not None:
             v, k, n = self.resolve_placeholders(default, depth + 1)
             return v, (SourceKind.UNKNOWN if k == SourceKind.UNKNOWN else SourceKind.PLACEHOLDER_DEFAULT), \
@@ -298,6 +335,11 @@ def read_config_file(path: Path, root: Path, force_fallback: bool = False, evide
     else:
         rel = evidence_path
     try:
+        if resolved_path.stat().st_size > 2 * 1024 * 1024:
+            return None, Unresolved(
+                "PARSE_ERROR", f"{rel}: 配置文件超过 2MiB 上限，未计入",
+                [Evidence(rel, 0, "", "")], "该文件配置未计入",
+            )
         text = resolved_path.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         return None, Unresolved("PARSE_ERROR", f"无法读取 {rel}: {e}", [Evidence(rel, 0, "", "")])
@@ -360,23 +402,53 @@ def build_property_set(owner: str, resource_dir: Path, root: Path, profile: str 
             loaded[key] = lf
         return loaded[key]
 
-    # 1) 确定活动 profile
+    # 1) 确定活动 profile：显式参数 > 环境变量 SPRING_PROFILES_ACTIVE >
+    #    spring.profiles.active；include 追加、group 展开、default 兜底。
+    probe = PropertySet(owner, env)
+    for base in ("bootstrap", "application"):
+        for p in groups.get(base, []):
+            lf = load(p)
+            probe.begin_layer()
+            for f in (lf.facts if lf else []):
+                if f.doc_profile is None:
+                    probe.put(f)
+
+    def _profile_list(key: str) -> list[str]:
+        vals = [rv.value for rv in probe.list_values(key) if rv.source != SourceKind.UNKNOWN]
+        return [x.strip() for v in vals for x in v.split(",") if x.strip()]
+
     if profile:
         active = [x.strip() for x in profile.split(",") if x.strip()]
     else:
-        active = []
-        probe = PropertySet(owner, env)
-        for base in ("bootstrap", "application"):
-            for p in groups.get(base, []):
-                lf = load(p)
-                for f in (lf.facts if lf else []):
-                    if f.doc_profile is None:
-                        probe.put(f)
-        r = probe.get("spring.profiles.active")
-        if r and r.source != SourceKind.UNKNOWN and r.value:
-            active = [x.strip() for x in r.value.split(",") if x.strip()]
+        env_active = probe._env_lookup("SPRING_PROFILES_ACTIVE")
+        if env_active:
+            active = [x.strip() for x in env_active.split(",") if x.strip()]
+        else:
+            active = _profile_list("spring.profiles.active")
+        if not active:
+            env_default = probe._env_lookup("SPRING_PROFILES_DEFAULT")
+            active = ([x.strip() for x in env_default.split(",") if x.strip()]
+                      if env_default else _profile_list("spring.profiles.default"))
         if not active:
             active = ["default"]
+    for inc in _profile_list("spring.profiles.include"):
+        if inc not in active:
+            active.append(inc)
+    # profile group 展开（可嵌套，防循环）
+    expanded: list[str] = []
+    queue = list(active)
+    seen_groups: set[str] = set()
+    while queue:
+        name = queue.pop(0)
+        if name not in expanded:
+            expanded.append(name)
+        if name in seen_groups:
+            continue
+        seen_groups.add(name)
+        for member in _profile_list(f"spring.profiles.group.{name}"):
+            if member not in expanded and member not in queue:
+                queue.append(member)
+    active = expanded
 
     ps = PropertySet(owner, env)
     order: list[tuple[Path, bool]] = []   # (文件, 是否只取有条件文档)
@@ -393,19 +465,30 @@ def build_property_set(owner: str, resource_dir: Path, root: Path, profile: str 
         if not lf:
             continue
         used_files.append(lf.rel)
-        for f in lf.facts:
-            if f.doc_profile is None:
-                ps.put(f)
-        for f in lf.facts:
-            if f.doc_profile is not None and _profile_match(f.doc_profile, active):
+        # 无条件文档先、匹配 profile 的文档后；每个文档为一层（列表整表替换）
+        for conditional in (False, True):
+            docs_seen: set[int] = set()
+            for f in lf.facts:
+                if conditional:
+                    if f.doc_profile is None or not _profile_match(f.doc_profile, active):
+                        continue
+                elif f.doc_profile is not None:
+                    continue
+                if f.doc_index not in docs_seen:
+                    docs_seen.add(f.doc_index)
+                    ps.begin_layer()
                 ps.put(f)
     for p in extra_files:
         lf = load(p)
         if not lf:
             continue
         used_files.append(lf.rel)
+        docs_seen = set()
         for f in lf.facts:
             if _profile_match(f.doc_profile, active):
+                if f.doc_index not in docs_seen:
+                    docs_seen.add(f.doc_index)
+                    ps.begin_layer()
                 ps.put(f)
     return ps, active, used_files, unresolved, degraded
 

@@ -51,7 +51,7 @@ def check_multi_layer_retry(ctx: ScanContext, chains: list[Chain], metrics_map: 
     # A) 同一边叠加 ≥2 种重试机制
     for edge in ctx.graph.edges.values():
         for mc in ("IDEMPOTENT", "NON_IDEMPOTENT"):
-            rps = [r for r in active_retries(edge, mc) if r.attempts.hi > 1]
+            rps = [r for r in active_retries(edge, mc, entry_constrained=True) if r.attempts.hi > 1]
             if len(rps) >= 2:
                 cert = "DEFINITE" if sum(1 for r in rps if r.attempts.lo > 1) >= 2 else "POSSIBLE"
                 sev = "MED" if cert == "DEFINITE" else "LOW"
@@ -115,7 +115,7 @@ def check_non_idempotent_retry(ctx: ScanContext, chains: list[Chain], metrics_ma
             ep_mcs = [method_class(ep.method) for ep in edge.endpoints]
             if all(k is not None and k != NON_IDEMPOTENT for k in ep_mcs):
                 continue
-        rps = [r for r in active_retries(edge, NON_IDEMPOTENT) if r.attempts.hi > 1]
+        rps = [r for r in active_retries(edge, NON_IDEMPOTENT, entry_constrained=True) if r.attempts.hi > 1]
         if not rps:
             continue
         cert = "DEFINITE" if any(r.attempts.lo > 1 for r in rps) else "POSSIBLE"

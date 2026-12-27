@@ -39,6 +39,7 @@ def extract_resilience4j(ctx: ScanContext) -> None:
         feign_edges = {e.request_scope or e.client_name: e for e in clients}
 
         covered: dict[str, set[str]] = {}
+        cb_seen = False
         visible = java_index.visible_types(svc.module)
         for jf in svc.java(ctx.root):
             consts = _file_string_consts(jf)
@@ -53,20 +54,22 @@ def extract_resilience4j(ctx: ScanContext) -> None:
                         methods_by_name.setdefault(m_item.name, []).append(m_item)
                 cls_retry = ann(t, "Retry")
                 cls_tl = ann(t, "TimeLimiter")
+                cls_cb = ann(t, "CircuitBreaker")
 
                 for m in t.members:
                     if m.kind != "method":
                         continue
                     ra = ann(m, "Retry") or cls_retry
                     ta = ann(m, "TimeLimiter") or cls_tl
-                    if not ra and not ta:
+                    cba = ann(m, "CircuitBreaker") or cls_cb
+                    if not ra and not ta and not cba:
                         continue
 
                     # 本类自调用不会再次经过 Spring 代理，跨类嵌套目前无法证明。
                     body = jf.body_text(m, "ns")
                     if body:
                         for h_name, h_list in methods_by_name.items():
-                            if h_name != m.name and any(ann(h, "Retry") or ann(h, "TimeLimiter") for h in h_list) and re.search(
+                            if h_name != m.name and any(ann(h, "Retry") or ann(h, "TimeLimiter") or ann(h, "CircuitBreaker") for h in h_list) and re.search(
                                 rf"(?<![\w.])(?:this\s*\.\s*)?{re.escape(h_name)}\s*\(", body
                             ):
                                 ev = ctx.ev(Evidence(jf.rel, m.line, f"{t.name}.{m.name}", h_name))
@@ -147,9 +150,34 @@ def extract_resilience4j(ctx: ScanContext) -> None:
                                     edge.timeout.effective = False
                                     edge.timeout.ineffective_reason = reason
                             else:
-                                edge.timeout.total_per_attempt = tv
+                                if ctx.cfg.get("resilience4j_order") == "timelimiter-outer":
+                                    # TimeLimiter 在外层：限制含全部重试与退避的总时长。
+                                    edge.timeout.total_deadline = tv
+                                else:
+                                    edge.timeout.total_per_attempt = tv
                                 edge.timeout.effective = True
 
+                    if cba:
+                        cb_seen = True
+                        ev = ctx.ev(Evidence(jf.rel, cba.line, f"@CircuitBreaker({t.name}.{m.name})", cba.raw))
+                        cb_name = _resolve_ann_name(cba.args, consts, ctx.java_index, jf, t, visible)
+                        fallback = cba.args.get("fallbackMethod")
+                        msg = (
+                            f"@CircuitBreaker(name={cb_name or '?'}) 位于 {t.name}#{m.name}：熔断开路快速失败"
+                            "不增加等待上界，但 fallback 与 Retry/TimeLimiter 嵌套顺序未纳入预算模型"
+                            + (f"（fallbackMethod={fallback} 可能再次调用下游）" if fallback else "")
+                        )
+                        ctx.unresolved.append(Unresolved("BLINDSPOT", msg, [ev], svc.node_id))
+                        for edge, _ in called_clients.values():
+                            edge.analysis_gaps.append("熔断器 fallback/嵌套顺序未建模，预算为不含 fallback 的上界")
+
+        if not cb_seen and svc.props.has_prefix("resilience4j.circuitbreaker"):
+            ctx.unresolved.append(Unresolved(
+                "BLINDSPOT",
+                f"{svc.name}: 存在 resilience4j.circuitbreaker 配置但未发现 @CircuitBreaker 注解，"
+                "编程式熔断器作用域未纳入预算模型",
+                [], svc.node_id,
+            ))
         # 已单独展开的 Endpoint 从无作用域边移除，未加注解的方法仍保留原始策略。
         for edge in feign_edges.values():
             covered_labels = covered.get(edge.id, set())
@@ -193,7 +221,7 @@ def _build_retry_policies(ctx: ScanContext, svc: Service) -> dict[str, RetryPoli
         jfac_res = _lookup_r4j_prop(ps, "retry", name, is_inst, "randomized-wait-factor")
 
         attempts, src, evs, _ = resolve_count(ctx, ma_res, add_initial=False, default_id="resilience4j.retry.max-attempts")
-        wd_tv = resolve_time(ctx, wd_res, "duration", default_id="resilience4j.retry.wait-duration")
+        wd_tv = resolve_time(ctx, wd_res, "duration", default_id="resilience4j.retry.wait-duration", zero="zero")
         evs = evs + [e for e in wd_tv.evidence if e not in evs]
 
         exp = resolve_bool(exp_res, False)

@@ -13,6 +13,7 @@ from .discover import is_within_root
 from .model import SEVERITY_ORDER, Evidence, Finding, Unresolved
 from .analysis import chain_analysis_gaps
 from .pipeline import ScanResult, run_scan, discover_all_profiles
+from .redact import redact_text, scrub_json
 from .report import scan_status
 
 
@@ -218,11 +219,36 @@ def run_diff(
         return data, md, worst
 
 
-def _fkey(f: Finding) -> tuple:
+def _stable_scope(scope: str) -> str:
+    """request_scope 含 AST 兄弟序号，加一行无关代码即变；签名只保留文件与业务标识。"""
+    if ">" in scope or ":call_expression:" in scope or ":function_declaration:" in scope:
+        files = []
+        for part in scope.split(">"):
+            head = part.split(":", 1)[0]
+            if head and head not in files:
+                files.append(head)
+        tail = scope.rsplit(":", 2)
+        return ">".join(files) + (":" + ":".join(tail[-2:]) if len(tail) >= 3 else "")
+    return scope
+
+
+def _stable_edge_key(res: ScanResult, edge_id: str) -> tuple:
+    edge = res.ctx.graph.edges.get(edge_id)
+    if edge is None:
+        return (edge_id,)
+    return (
+        edge.caller, edge.callee, edge.kind, edge.client_name,
+        _stable_scope(edge.request_scope),
+        tuple(ep.label for ep in edge.endpoints),
+    )
+
+
+def _fkey(f: Finding, res: ScanResult | None = None) -> tuple:
     # 资源、单位规则可能没有调用边；按配置字段区分，避免多个问题互相覆盖。
     # 不使用行号或原始值，使无关换行和同一字段数值变化保持同一身份。
     evidence_key = tuple(sorted({(e.file, e.key) for e in f.evidence}))
-    return (f.rule, tuple(f.edge_ids), f.method_class, evidence_key)
+    edge_key = tuple(_stable_edge_key(res, eid) if res is not None else (eid,) for eid in f.edge_ids)
+    return (f.rule, edge_key, f.method_class, evidence_key)
 
 
 def _compare_results(
@@ -239,8 +265,8 @@ def _compare_results(
         _record_skipped_links(base, base_skipped_links, "基线")
     base_skipped = sorted(set(base_skipped_links or []) | set(base.ctx.skipped_links))
     head_skipped = sorted(set(head.ctx.skipped_links))
-    base_f = {_fkey(f): f for f in base.findings if not f.suppressed}
-    head_f = {_fkey(f): f for f in head.findings if not f.suppressed}
+    base_f = {_fkey(f, base): f for f in base.findings if not f.suppressed}
+    head_f = {_fkey(f, head): f for f in head.findings if not f.suppressed}
 
     new_f: list[Finding] = []
     worsened_f: list[tuple[Finding, Finding]] = []
@@ -267,16 +293,35 @@ def _compare_results(
                 (
                     res.ctx.graph.edges[e].kind,
                     res.ctx.graph.edges[e].client_name,
-                    res.ctx.graph.edges[e].request_scope,
+                    _stable_scope(res.ctx.graph.edges[e].request_scope),
                     tuple(ep.label for ep in res.ctx.graph.edges[e].endpoints),
                 )
                 for e in ch.edges
             ),
         )
 
-    base_m = {sig(base, c.id): base.metrics_map[c.id] for c in base.chains}
-    base_chains = {sig(base, c.id): c for c in base.chains}
-    head_m = {sig(head, c.id): (c, head.metrics_map[c.id]) for c in head.chains}
+    def sig_keys(res: ScanResult) -> dict[str, tuple]:
+        # 同文件同路径的多个请求稳定签名相同，按原始作用域顺序加出现序消歧，
+        # 无关代码插入不改变相对顺序，同一请求仍对齐。
+        ordered = sorted(
+            res.chains,
+            key=lambda c: (sig(res, c.id),
+                           tuple(res.ctx.graph.edges[e].request_scope for e in c.edges)),
+        )
+        counts: dict[tuple, int] = {}
+        out: dict[str, tuple] = {}
+        for c in ordered:
+            s = sig(res, c.id)
+            occ = counts.get(s, 0)
+            counts[s] = occ + 1
+            out[c.id] = (*s, occ)
+        return out
+
+    base_keys = sig_keys(base)
+    head_keys = sig_keys(head)
+    base_m = {base_keys[c.id]: base.metrics_map[c.id] for c in base.chains}
+    base_chains = {base_keys[c.id]: c for c in base.chains}
+    head_m = {head_keys[c.id]: (c, head.metrics_map[c.id]) for c in head.chains}
 
     deltas: list[dict] = []
     slo_breached = False
@@ -452,4 +497,6 @@ def _compare_results(
         for f in resolved_f:
             lines.append(f"- **[RESOLVED][{f.severity}] `{f.rule}`**：{f.message}")
         lines.append("")
-    return data, "\n".join(lines), exit_code
+    scrubbed = scrub_json(data)
+    assert isinstance(scrubbed, dict)
+    return scrubbed, redact_text("\n".join(lines)), exit_code

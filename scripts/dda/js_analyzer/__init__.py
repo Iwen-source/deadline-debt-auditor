@@ -84,6 +84,13 @@ class FrontendAnalyzer:
         for key, edge in st.records.items():
             inst = st.record_instances[key]
             edge.analysis_gaps = list(dict.fromkeys([*edge.analysis_gaps, *inst.gaps]))
+            snapshot = st.record_snapshots.get(key)
+            if snapshot is not None and snapshot != (inst.config.get("timeout"), len(inst.retries)):
+                # 请求记录后实例 timeout/重试被修改：快照值未必等于运行时生效值。
+                edge.analysis_gaps = list(dict.fromkeys([
+                    *edge.analysis_gaps,
+                    "实例 timeout/重试在请求记录后被修改，执行顺序与生效值需核对",
+                ]))
             st.ctx.graph.add_edge(edge)
         return self.binder.build_stats()
 

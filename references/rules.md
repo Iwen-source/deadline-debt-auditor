@@ -76,3 +76,19 @@ mybatis:
   configuration:
     default-statement-timeout: 1   # 注意：单位为秒
 ```
+
+## 诊断类条目（非 12 条风险规则）
+
+以下条目出现在报告 `findings`/`unresolved` 中，用于披露输入与配置问题，本身不按风险规则门禁（`CONFIG_WARN`/`INVALID_SUPPRESS` 为 INFO）：
+
+| ID | 含义 |
+|---|---|
+| `INVALID_SUPPRESS` | `.dda.yml` suppress 无效：缺 `reason`、规则名未知或字段类型错误，抑制未生效 |
+| `CONFIG_WARN` | `.dda.yml` 未知字段/阈值键，或门禁相关覆盖（thresholds/suppress/exclude）已影响结论 |
+| `ALIAS_CONFLICT` | 同一别名/目标存在冲突声明，无法唯一解析 |
+| `UNMAPPED_EXTRA_CONFIG` | 显式提供的外部快照未匹配到任何服务，未参与计算 |
+| `MULTI_DATASOURCE` | 多数据源场景，资源等待需逐数据源核对 |
+| `BLINDSPOT` | 未建模客户端/机制（RestTemplate、WebClient、Sentinel、@CircuitBreaker fallback、本地 spring.config.import、Gateway MVC 近似提取等），相关结论降级 |
+| `PARSE_ERROR` / `UNIT_ERROR` / `PLACEHOLDER` | 配置解析、单位或占位符无法确定，相关值按 UNKNOWN 处理 |
+| `SKIPPED_SYMLINK` / `SKIPPED_DIR` / `SKIPPED_LARGE_FILE` | 仓外链接、产物名目录或超大文件被跳过并留痕，扫描不完整 |
+| `UNVERIFIED_DEFAULT` / `REMOTE_CONFIG` / `UNKNOWN_VERSION` | 默认值未核实、远程配置未提供快照、框架版本未识别 |

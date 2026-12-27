@@ -29,6 +29,8 @@ DEFAULTS = {
     },
     "idempotency_markers": ["Idempotency-Key", "Idempotent", "idempotencyKey", "dedupKey"],
     "suppress": [],
+    # Resilience4j 切面顺序：retry-outer（默认，A7）/ timelimiter-outer
+    "resilience4j_order": "retry-outer",
 }
 
 
@@ -68,6 +70,8 @@ def load_config(path: Path | None) -> tuple[dict, list[str]]:
     warns: list[str] = []
     if not path or not path.exists():
         return cfg, warns
+    if path.stat().st_size > 2 * 1024 * 1024:
+        raise ValueError("项目配置超过 2MiB 上限")
     text = path.read_text(encoding="utf-8", errors="replace")
     # 先用统一加载器检查重复键，避免项目配置与业务配置的解析规则不同。
     from .loaders import LoadError
@@ -88,6 +92,11 @@ def load_config(path: Path | None) -> tuple[dict, list[str]]:
         raise ValueError("项目配置顶层必须是映射")
     for k, v in data.items():
         if k == "thresholds" and isinstance(v, dict):
+            known_thresholds = DEFAULTS["thresholds"]
+            assert isinstance(known_thresholds, dict)
+            for tk in v:
+                if tk not in known_thresholds:
+                    warns.append(f".dda.yml 未知 thresholds 字段: {tk}（未生效，请核对拼写）")
             cfg["thresholds"].update(v)
         elif k in cfg:
             cfg[k] = v
@@ -98,6 +107,19 @@ def load_config(path: Path | None) -> tuple[dict, list[str]]:
     cfg['_config_lines'] = {fact.key: fact.line for fact in facts}
     if "unknown_attempts_max" in (data.get("thresholds") or {}):
         warns.append("thresholds.unknown_attempts_max 已弃用；无法确定的重试次数按 [1, ∞]，不以分析截断值冒充真实上限")
+    # 门禁相关覆盖必须在报告中显式可见，不能靠仓库内配置静默放宽阻断。
+    gate_overrides = []
+    if isinstance(data.get("thresholds"), dict) and data["thresholds"]:
+        gate_overrides.append("thresholds")
+    if data.get("suppress"):
+        gate_overrides.append("suppress")
+    if data.get("exclude"):
+        gate_overrides.append("exclude")
+    if gate_overrides:
+        warns.append(
+            ".dda.yml 覆盖了门禁相关设置（" + "/".join(gate_overrides)
+            + "），报告结论与退出码已受其影响，请核对理由"
+        )
     return cfg, warns
 
 
@@ -120,9 +142,20 @@ def _validate(cfg: dict) -> None:
             raise ValueError(f"{key} 必须是字符串列表")
     if not isinstance(cfg["suppress"], list) or any(not isinstance(v, dict) for v in cfg["suppress"]):
         raise ValueError("suppress 必须是映射列表")
+    for item in cfg["suppress"]:
+        for key in ("rule", "reason", "edge"):
+            if key in item and item[key] is not None and not isinstance(item[key], str):
+                raise ValueError(f"suppress.{key} 必须是字符串")
+        if not str(item.get("rule") or "").strip():
+            raise ValueError("suppress.rule 必填且必须是非空字符串")
+    for key, value in cfg["env"].items():
+        if not isinstance(value, (str, int, float, bool)) or value is None:
+            raise ValueError(f"env.{key} 必须是标量值")
     for key in ("profile", "frontend_mode"):
         if cfg[key] is not None and not isinstance(cfg[key], str):
             raise ValueError(f"{key} 必须是字符串")
+    if cfg.get("resilience4j_order") not in ("retry-outer", "timelimiter-outer"):
+        raise ValueError("resilience4j_order 必须是 retry-outer 或 timelimiter-outer")
     thresholds = cfg["thresholds"]
     for key in ("amplification", "max_default_ms", "unknown_attempts_max", "max_depth", "max_chains"):
         thresholds[key] = _number(thresholds[key], f"thresholds.{key}", 0 if key == "max_default_ms" else 1,

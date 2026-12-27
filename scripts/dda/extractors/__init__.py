@@ -42,8 +42,15 @@ def resolve_time(
     default_id: str | None = None,
     neg_is_unbounded: bool = False,
     owner_id: str | None = None,
+    zero: str = "unknown",
 ) -> TimeValue:
-    """将 Resolved 解析为 TimeValue，登记证据与单位可疑检查；缺失时回退默认值表或 UNKNOWN。"""
+    """将 Resolved 解析为 TimeValue，登记证据与单位可疑检查；缺失时回退默认值表或 UNKNOWN。
+
+    zero 决定显式 0 的语义（逐组件核对，禁止静默按 0ms）：
+    - "unbounded"：该组件 0 表示不设超时（axios/Feign/网关/Redis/MyBatis 语句等）；
+    - "zero"：0 是合法零时长（如重试退避 wait-duration）；
+    - "unknown"（默认）：语义未确认，按 UNKNOWN + 诊断处理，绝不按 0ms 假安全。
+    """
     if res is None:
         if default_id is not None:
             tv = defaults.time_value(default_id)
@@ -81,8 +88,13 @@ def resolve_time(
     elif kind == "int_ms":
         ctx.unit_checks.append(("int_ms", val, ev, owner_id))
 
-    if val == 0 and default_id == "axios.timeout":
-        return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "0 表示不设超时")
+    if val == 0 and zero != "zero":
+        if zero == "unbounded" or default_id == "axios.timeout":
+            return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "0 表示不设超时")
+        ctx.unresolved.append(
+            Unresolved("PARSE_ERROR", f"超时为 0 且该组件 0 语义未确认 {ev.key}={res.value}，按 UNKNOWN 处理（不按 0ms）", [ev])
+        )
+        return TimeValue(Interval.unknown((ev.id,)), SourceKind.UNKNOWN, [ev], "0 语义未确认")
 
     note = "; ".join(x for x in (res.note, u_note) if x)
     return TimeValue(Interval.exact(val, (ev.id,)), res.source, [ev], note)

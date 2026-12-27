@@ -64,7 +64,7 @@ def extract_resources(ctx: ScanContext) -> None:
                 or _has_mybatis_dep(ctx, svc)
             )
             if uses_mybatis:
-                stmt_tv = resolve_time(ctx, stmt_res, "int_seconds", default_id="mybatis.default-statement-timeout", owner_id=rid)
+                stmt_tv = resolve_time(ctx, stmt_res, "int_seconds", default_id="mybatis.default-statement-timeout", owner_id=rid, zero="unbounded")
             else:
                 stmt_tv = TimeValue(
                     Interval.unknown(),
@@ -115,7 +115,7 @@ def extract_resources(ctx: ScanContext) -> None:
             hit = ps.first("spring.data.redis.timeout", "spring.redis.timeout")
             r_res = hit[1] if hit else None
             rid = f"res:{resource_scope}/redis"
-            r_tv = resolve_time(ctx, r_res, "duration", default_id="redis.lettuce.timeout", owner_id=rid)
+            r_tv = resolve_time(ctx, r_res, "duration", default_id="redis.lettuce.timeout", owner_id=rid, zero="unbounded")
             redis_ops = int(svc_ops.get("redis", 1))
             ctx.graph.add_node(
                 Node(

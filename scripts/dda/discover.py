@@ -77,6 +77,7 @@ def walk(
     frontend_src_dirs: list[str] | tuple[str, ...] | None = None,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     skipped_large_files: list[str] | None = None,
+    skipped_dirs: list[str] | None = None,
 ) -> tuple[list[Module], list[FrontendApp]]:
     modules: list[Module] = []
     fronts: list[FrontendApp] = []
@@ -129,7 +130,9 @@ def walk(
                     if p in seen:
                         continue
                     rel_parts = p.relative_to(app_dir).parts[:-1]
-                    if any(part in SKIP_DIRS or part.startswith(".") for part in rel_parts):
+                    # src 等源码目录内只跳 node_modules 与隐藏目录；build/out/target/
+                    # dist/coverage 可能是业务代码目录，静默跳过会整段漏审。
+                    if any(part == "node_modules" or part.startswith(".") for part in rel_parts):
                         continue
                     if within(p) and size_ok(p):
                         seen.add(p)
@@ -142,7 +145,25 @@ def walk(
         rel = "" if rel == "." else rel
         kept_dirs: list[str] = []
         for x in sorted(dirnames):
-            if x in SKIP_DIRS or x.startswith(".") or _excluded(f"{rel}/{x}".lstrip("/"), excludes):
+            # src 树内的 build/out/dist 等可能是业务目录，不按产物目录剪枝。
+            in_src_tree = "src" in rel.split("/")
+            if (x in SKIP_DIRS and not (in_src_tree and x not in ("node_modules",))) \
+                    or x.startswith(".") or _excluded(f"{rel}/{x}".lstrip("/"), excludes):
+                if skipped_dirs is not None and x in ("build", "out", "dist", "coverage"):
+                    # 产物名目录被剪枝且内含源码文件时留痕，避免静默漏审。
+                    sub_dir = d / x
+                    try:
+                        has_source = any(
+                            p.suffix in (".java", ".js", ".ts", ".vue", ".jsx", ".tsx")
+                            for p in list(sub_dir.rglob("*"))[:200]
+                            if p.is_file()
+                        )
+                    except OSError:
+                        has_source = False
+                    if has_source:
+                        rel_skip = f"{rel}/{x}".lstrip("/")
+                        if rel_skip not in skipped_dirs:
+                            skipped_dirs.append(rel_skip)
                 continue
             sub = d / x
             if sub.is_symlink() and not is_within_root(sub, resolved_root):
@@ -164,10 +185,12 @@ def walk(
         pom = d / "pom.xml"
         has_pom = "pom.xml" in filenames and within(pom) and pom.exists()
         if res_ok or java_ok or has_pom:
-            pom_text = pom.read_text(encoding="utf-8", errors="replace") if has_pom else ""
+            # pom.xml 同样受文件大小上限约束，超限留痕而非整文件读入内存
+            pom_text = (pom.read_text(encoding="utf-8", errors="replace")
+                        if has_pom and size_ok(pom) else "")
             jfiles = [p for p in sorted(java.rglob("*.java")) if within(p) and size_ok(p)] if java_ok else []
             modules.append(Module(d, rel, pom_text, res, jfiles))
-        if "package.json" in filenames and within(d / "package.json"):
+        if "package.json" in filenames and within(d / "package.json") and size_ok(d / "package.json"):
             try:
                 pkg = json.loads((d / "package.json").read_text(encoding="utf-8", errors="replace"))
             except (json.JSONDecodeError, OSError):
@@ -177,8 +200,9 @@ def walk(
             raw_deps = pkg.get("dependencies")
             raw_dev_deps = pkg.get("devDependencies")
             deps: dict[str, str] = {
-                **(raw_deps if isinstance(raw_deps, dict) else {}),
-                **(raw_dev_deps if isinstance(raw_dev_deps, dict) else {}),
+                str(k): str(v)
+                for src in (raw_deps, raw_dev_deps) if isinstance(src, dict)
+                for k, v in src.items()
             }
             direct_fe = "vue" in deps or "axios" in deps
             if direct_fe:
@@ -194,7 +218,12 @@ def walk(
                 # monorepo 根 package.json 若仅用于提升依赖（无自身源码），不建空前端节点；子包有源码或非 workspace 根正常纳入
                 if (direct_fe and (not is_workspace_root or files)) or (not direct_fe and files):
                     envs = sorted(p for p in d.iterdir() if p.name.startswith(".env") and within(p) and p.is_file())
-                    fronts.append(FrontendApp(d, rel, pkg.get("name") or d.name, merged_deps, files, envs))
+                    pkg_name = pkg.get("name")
+                    fronts.append(FrontendApp(
+                        d, rel,
+                        pkg_name if isinstance(pkg_name, str) and pkg_name else d.name,
+                        merged_deps, files, envs,
+                    ))
     return modules, fronts
 
 

@@ -53,9 +53,10 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
             if (maven is not None and svc.module.rel in maven.xml)
             else has_dep(svc.module.pom_text, "spring-retry")
         )
-        if (lb_enabled_res is not None and resolve_bool(lb_enabled_res, False)) or (
-            lb_enabled_res is None and ps.has_prefix("spring.cloud.loadbalancer.retry") and has_spring_retry
-        ):
+        # 框架默认 retry.enabled=true：classpath 有 spring-retry 即生效，
+        # 无任何 LB 配置时也不能漏检（否则上界低估）。显式 enabled=false 才关闭。
+        lb_default_on = lb_enabled_res is None and has_spring_retry
+        if (lb_enabled_res is not None and resolve_bool(lb_enabled_res, False)) or lb_default_on:
             same_iv, s_src, s_evs, _ = resolve_count(
                 ctx, ps.get("spring.cloud.loadbalancer.retry.max-retries-on-same-service-instance"),
                 add_initial=True, default_id="loadbalancer.retry.max-retries-on-same-service-instance",
@@ -70,6 +71,9 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
             evs = []
             if lb_enabled_res:
                 evs.append(ctx.ev(lb_enabled_res.evidence))
+            elif lb_default_on:
+                # 默认开启须有证据链：默认值表条目（FRAMEWORK_DEFAULT），不冒充显式配置。
+                evs.append(ctx.ev(defaults.evidence("loadbalancer.retry.enabled")))
             evs.extend(e for e in s_evs + n_evs if e not in evs)
             if all_ops_res:
                 evs.append(ctx.ev(all_ops_res.evidence))
@@ -84,11 +88,13 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
                             jitter=False,
                             exponential=False,
                             applies_to_methods=None if all_ops else {"GET"},
-                            confidence="HIGH",
+                            confidence="MEDIUM" if lb_default_on else "HIGH",
                             source=src,
                             evidence=evs,
                             order=60,
                             backoff_applicable=False,
+                            conditions=(["LoadBalancer 重试为框架默认开启（classpath 含 spring-retry），未显式配置"]
+                                        if lb_default_on else []),
                         )
                     )
 
@@ -106,9 +112,9 @@ def extract_loadbalancer(ctx: ScanContext) -> None:
                 conn_default = edge.timeout.connect and any(e.file == "defaults.json" for e in edge.timeout.connect.evidence)
                 read_default = edge.timeout.read and any(e.file == "defaults.json" for e in edge.timeout.read.evidence)
                 if r_conn and conn_default:
-                    edge.timeout.connect = resolve_time(ctx, r_conn, "int_ms", owner_id=edge.id)
+                    edge.timeout.connect = resolve_time(ctx, r_conn, "int_ms", owner_id=edge.id, zero="unbounded")
                 if r_read and read_default:
-                    edge.timeout.read = resolve_time(ctx, r_read, "int_ms", owner_id=edge.id)
+                    edge.timeout.read = resolve_time(ctx, r_read, "int_ms", owner_id=edge.id, zero="unbounded")
 
                 same_r = ps.get(f"{target}.ribbon.MaxAutoRetries") or ps.get("ribbon.MaxAutoRetries")
                 next_r = ps.get(f"{target}.ribbon.MaxAutoRetriesNextServer") or ps.get("ribbon.MaxAutoRetriesNextServer")

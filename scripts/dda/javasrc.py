@@ -89,10 +89,15 @@ class LineIndex:
 
 def split_top(s: str, sep: str = ",") -> list[str]:
     out, buf, depth, q = [], "", 0, None
+    escaped = False
     for ch in s:
         if q:
             buf += ch
-            if ch == q:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == q:
                 q = None
             continue
         if ch in "\"'`":

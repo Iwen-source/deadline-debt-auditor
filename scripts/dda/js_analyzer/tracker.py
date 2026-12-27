@@ -278,9 +278,39 @@ class ExecutionTracker:
                 if (args and isinstance(args[0], dict))
                 else ({} if not args else {"*": UNKNOWN})
             )
-            inst = Instance(mod, name or "default", cfg_dict, n)
+            # 真实 axios：create 在创建时合并全局 defaults，之后全局修改不影响已创建实例。
+            global_cfg = (
+                dict(st.global_axios_instance.config)
+                if st.global_axios_instance is not None
+                else {}
+            )
+            merged = {**global_cfg, **cfg_dict}
+            inst = Instance(mod, name or "default", merged, n)
             st.instances.append(inst)
             return inst
+        if target == ("builtin", "axios"):
+            # 全局 axios 本体即默认实例：axios({method,url,...}) 与 axios(url, config)。
+            inst = st.default_instance(mod)
+            if args and isinstance(args[0], dict):
+                config = args[0]
+                self.binder.record_request(
+                    inst,
+                    config.get("url", UNKNOWN),
+                    config.get("method", "GET"),
+                    config,
+                    n,
+                    mod,
+                )
+            elif args and isinstance(args[0], str):
+                config = args[1] if len(args) > 1 and isinstance(args[1], dict) else {}
+                self.binder.record_request(
+                    inst, args[0], config.get("method", "GET"), config, n, mod
+                )
+            else:
+                self.binder.record_request(
+                    inst, UNKNOWN, None, {"*": UNKNOWN}, n, mod
+                )
+            return UNKNOWN
         if isinstance(obj, Instance) and prop in _HTTP_METHODS:
             self._call_axios_method(obj, prop, args, n, mod)
             return UNKNOWN

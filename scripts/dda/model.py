@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from .interval import Interval
+from .redact import redact_raw, redact_text
 
 
 class SourceKind(str, Enum):
@@ -41,6 +42,12 @@ class Evidence:
     key: str
     raw: str
     note: str = ""
+
+    def __post_init__(self) -> None:
+        # 证据原文在创建时即脱敏，任何出口（报告/explain/dump）都拿不到密钥原文。
+        object.__setattr__(self, "raw", redact_raw(self.key, self.raw))
+        if self.note:
+            object.__setattr__(self, "note", redact_text(self.note))
 
     @property
     def id(self) -> str:
@@ -100,10 +107,16 @@ class RetryPolicy:
         if self.applies_to_methods is None:
             return True
         allowed = {m.upper() for m in self.applies_to_methods}
+        known = {m for m in methods if m}
         if mc == IDEMPOTENT:
-            cands = {m for m in methods if m and method_class(m) == IDEMPOTENT} or {"GET"}
+            cands = {m for m in known if method_class(m) == IDEMPOTENT}
+            if not cands:
+                # 边上方法全已知且无幂等方法时，该变体不走此边；全未知才用代表方法。
+                return not known and "GET" in allowed
         else:
-            cands = {m for m in methods if m and method_class(m) == NON_IDEMPOTENT} or {"POST"}
+            cands = {m for m in known if method_class(m) == NON_IDEMPOTENT}
+            if not cands:
+                return not known and "POST" in allowed
         return bool(cands & allowed)
 
     def to_json(self) -> dict:
@@ -200,7 +213,7 @@ class Edge:
                 "binding_evidence": [e.id for e in self.binding_evidence],
                 "request_scope": self.request_scope, "analysis_gaps": list(self.analysis_gaps),
                 "retry_status": self.retry_status, "route_ids": self.route_ids,
-                "endpoints": [{"method": e.method, "path": e.path, "evidence": e.evidence.id if e.evidence else None,
+                "endpoints": [{"method": e.method, "path": redact_text(e.path), "evidence": e.evidence.id if e.evidence else None,
                                "idempotency_evidence": [ev.id for ev in e.idempotency_evidence]}
                               for e in self.endpoints],
                 "timeout": self.timeout.to_json(),
@@ -309,8 +322,8 @@ class Finding:
     def to_json(self) -> dict:
         return {"rule": self.rule, "severity": self.severity, "certainty": self.certainty,
                 "method_class": self.method_class, "edge_ids": self.edge_ids, "chain_ids": sorted(self.chain_ids),
-                "message": self.message, "evidence": [e.id for e in self.evidence],
-                "suggestion": self.suggestion, "suppressed": self.suppressed, "suppress_reason": self.suppress_reason,
+                "message": redact_text(self.message), "evidence": [e.id for e in self.evidence],
+                "suggestion": redact_text(self.suggestion), "suppressed": self.suppressed, "suppress_reason": redact_text(self.suppress_reason),
                 "gate_eligible": self.gate_eligible, "assumptions": list(self.assumptions)}
 
 
@@ -322,5 +335,5 @@ class Unresolved:
     impact: str = ""
 
     def to_json(self) -> dict:
-        return {"kind": self.kind, "message": self.message, "evidence": [e.id for e in self.evidence],
-                "impact": self.impact}
+        return {"kind": self.kind, "message": redact_text(self.message), "evidence": [e.id for e in self.evidence],
+                "impact": redact_text(self.impact)}

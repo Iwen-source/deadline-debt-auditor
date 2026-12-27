@@ -9,7 +9,7 @@ from ..discover import FrontendApp
 from ..graph import ScanContext
 from ..interval import Interval
 from ..javasrc import split_top
-from ..loaders import load_env
+from ..loaders import LoadError, load_env
 from ..model import Evidence, Node, RetryPolicy, SourceKind, Unresolved, stable_id
 from . import register_extractor
 
@@ -68,11 +68,24 @@ def _load_app_env(
         if not p:
             continue
         rel = p.relative_to(ctx.root).as_posix()
-        for f in load_env(p.read_text(encoding="utf-8", errors="replace"), rel):
+        try:
+            facts = load_env(p.read_text(encoding="utf-8", errors="replace"), rel)
+        except (LoadError, OSError) as err:
+            ctx.unresolved.append(Unresolved("PARSE_ERROR", f"{rel}: {err}", [Evidence(rel, 0, "", "")]))
+            continue
+        for f in facts:
+            # 不把全部 .env 变量登记为证据：未被代码引用的密钥不得进入报告。
+            # Evidence 创建时已按密钥键名脱敏；此处仅保留引用时可追溯的位置信息。
             out[f.key] = (
                 f.value,
-                ctx.ev(Evidence(rel, f.line, f.key, f"{f.key}={f.value}")),
+                Evidence(rel, f.line, f.key, f"{f.key}={f.value}"),
             )
+    # Vite/构建模式内建变量：按 --frontend-mode 求值，避免 prod/dev 分支误选。
+    builtin_ev = Evidence(app.rel, 0, "frontend_mode", mode)
+    out.setdefault("MODE", (mode, builtin_ev))
+    out.setdefault("NODE_ENV", (mode, builtin_ev))
+    out.setdefault("PROD", (mode == "production", builtin_ev))  # type: ignore[arg-type]
+    out.setdefault("DEV", (mode != "production", builtin_ev))  # type: ignore[arg-type]
     return out
 
 

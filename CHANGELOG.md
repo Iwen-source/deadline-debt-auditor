@@ -2,6 +2,31 @@
 
 本文件记录 `deadline-debt-auditor` 的重要版本变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格。
 
+## [1.5.0] - 2026-12-27
+
+### 安全
+- 报告、JSON、Markdown、diff 与 `--dump-stage` 全面密钥脱敏；前端 `.env` 未引用变量不再登记为证据进入报告。
+- YAML 锚点/合并键展开增加预算上限（facts/节点/深度），超限降级为 `PARSE_ERROR` 而非 OOM；配置文件、`.dda.yml`、`pom.xml`、`package.json` 增加大小上限。
+- 默认报告目录改为不可预测随机后缀；写报告拒绝跟随目录/文件符号链接。
+- Markdown 用户派生文本转义，防表格破坏与标题/链接注入。
+
+### 修复
+- 超时 `0` 按组件语义处理（Feign/Gateway/Ribbon/Redis/MyBatis 为无上限，Resilience4j wait-duration 为合法 0，其余未知并留痕），不再把 0 当 0ms 假安全；`MICROSECONDS`/`NANOSECONDS` 不再误读为秒。
+- 建链方法类只约束入口边，下游异方法边不再截断/丢失；不同 Endpoint 的重试策略不再误嵌套相乘；`UNBOUNDED_WAIT` 考虑 TimeLimiter 等更小有效上限。
+- 前端 `src/` 下 `build/out/dist/coverage` 等业务目录不再静默跳过；被剪枝的产物名目录含源码时留痕降级。
+- Gateway MVC（`spring.cloud.gateway.server.webmvc`）近似提取并标盲区，不再静默零路由；路由下标缺口留痕。
+- LoadBalancer 重试按框架默认（spring-retry 在 classpath 时默认开启）建模，显式 `enabled=false` 才关闭。
+- 全局 `axios({...})` 调用识别；`axios.create` 继承创建时刻的全局 defaults；Vite `resolve.alias` 解析；`import.meta.env.PROD/DEV`、`NODE_ENV` 按 frontend-mode 求值。
+- 占位符环境变量优先于配置文件；高优先级配置列表整表替换；`on-profile` 列表写法；profile 的 include/default/group/环境变量来源；本地 `spring.config.import` 留痕降级。
+- `@CircuitBreaker` 盲区诊断，Resilience4j 切面顺序可经 `.dda.yml resilience4j_order` 配置。
+- diff 链签名与 finding 身份去除 AST 兄弟序号，加无关代码不再报删除+新增；`CALL_CYCLE` 不再被自身截断降级失去门禁资格。
+- 求解器建议 cap 永不超预算、回代保留共享总预算、`min_feasible_slo` 回代验证后才呈现；`--slo` 不可行退出码 2。
+- GBK 等非 UTF-8 Java 源码容错解码留痕；`@EnableFeignClients(defaultConfiguration=...)` 注册判定；Feign 父接口方法纳入 Endpoint。
+- 异常输入（`package.json` 类型错误、suppress 字段类型错误、未知 suppress 规则/阈值键）不再 traceback 崩溃或静默失效；门禁相关配置覆盖在报告中显式警告。
+
+### 文档
+- README 新增 `.dda.yml` 全字段配置参考与 CLI 选项说明；`references/rules.md` 新增诊断类条目表。
+
 ## [1.4.1] - 2026-12-26
 
 ### 新增

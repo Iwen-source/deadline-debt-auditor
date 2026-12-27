@@ -31,6 +31,7 @@
 | `gateway.retry.retries` | `3` | count | corroborated | 不含首次调用（总尝试 `N=4`） |
 | `gateway.retry.methods` | `GET` | methods | corroborated | 默认仅重试 `GET` |
 | `gateway.retry.backoff` | `0` | ms | corroborated | 默认不开启退避 |
+| `loadbalancer.retry.enabled` | `true` | bool | corroborated | 默认开启；classpath 含 spring-retry 时生效，显式 `enabled=false` 才关闭 |
 | `loadbalancer.retry.max-retries-on-same-service-instance` | `0` | count | corroborated | 同实例默认不重试 |
 | `loadbalancer.retry.max-retries-on-next-service-instance` | `1` | count | corroborated | 默认换实例重试 1 次（启用重试时） |
 | `loadbalancer.retry.retry-on-all-operations` | `false` | bool | corroborated | `false` 时仅重试 `GET` |
