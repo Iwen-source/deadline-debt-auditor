@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, resolve, relative, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -56,7 +56,8 @@ test('注册失败能报告错误并允许修复后重试', () => {
 test('真实 npm 包搬到含中文和空格的目录后，技能与 Python 报告均可用', async () => {
   const tempRoot = process.env.DDA_TEST_TMPDIR ? resolve(process.env.DDA_TEST_TMPDIR) : join(tmpdir(), 'dda-plugin-tests')
   mkdirSync(tempRoot, { recursive: true })
-  const scratch = mkdtempSync(join(tempRoot, 'plugin-pack-'))
+  // macOS tmpdir 经符号链接（/var→/private/var），import 解析真实路径，断言须用规范化路径
+  const scratch = mkdtempSync(join(realpathSync(tempRoot), 'plugin-pack-'))
   try {
     const packed = runNpmPack(scratch, join(scratch, 'npm-cache'))
     const files = new Set(packed.files.map(file => file.path))
@@ -96,7 +97,7 @@ test('真实 npm 包搬到含中文和空格的目录后，技能与 Python 报�
     assert.equal(manifest.version, JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version)
     assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
   } finally {
-    const within = relative(tempRoot, scratch)
+    const within = relative(realpathSync(tempRoot), scratch)
     assert.ok(within && !within.startsWith('..') && !isAbsolute(within))
     rmSync(scratch, { recursive: true, force: true })
   }
@@ -105,7 +106,7 @@ test('真实 npm 包搬到含中文和空格的目录后，技能与 Python 报�
 test('loadSkill 支持多行 YAML folded/literal frontmatter', () => {
   const tempRoot = process.env.DDA_TEST_TMPDIR ? resolve(process.env.DDA_TEST_TMPDIR) : join(tmpdir(), 'dda-plugin-tests')
   mkdirSync(tempRoot, { recursive: true })
-  const scratch = mkdtempSync(join(tempRoot, 'frontmatter-'))
+  const scratch = mkdtempSync(join(realpathSync(tempRoot), 'frontmatter-'))
   try {
     const skillDir = join(scratch, 'skills', 'deadline-debt-auditor')
     mkdirSync(skillDir, { recursive: true })
