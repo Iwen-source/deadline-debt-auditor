@@ -28,6 +28,19 @@ class LoadError(Exception):
     pass
 
 
+class _Budget:
+    """同时限制事实与合并键展开，允许正常锚点复用。"""
+    def __init__(self) -> None:
+        self.nodes = 0
+        self.facts = 0
+
+    def visit(self, depth: int, fact: bool = False) -> None:
+        self.nodes += 1
+        self.facts += int(fact)
+        if self.nodes > 60000 or self.facts > 20000 or depth > 100:
+            raise LoadError("YAML 展开超过预算（60000 节点、20000 条事实或 100 层深度），该文件未计入")
+
+
 _PROFILE_KEYS = ("springconfigactivateonprofile", "springprofiles")
 
 
@@ -42,17 +55,22 @@ def _profile_of(facts: list[RawFact]) -> str | None:
 # ---------------- YAML ----------------
 def load_yaml(text: str, rel: str, force_fallback: bool = False) -> tuple[list[RawFact], bool]:
     """返回 (facts, degraded)。"""
+    if len(text.encode("utf-8")) > 2 * 1024 * 1024:
+        raise LoadError(f"{rel}: YAML 超过 2MiB 大小预算")
     if HAS_YAML and not force_fallback:
         try:
             docs = list(yaml.compose_all(text, Loader=yaml.SafeLoader))
         except yaml.YAMLError as e:  # type: ignore
             raise LoadError(f"YAML 语法错误: {str(e).splitlines()[0]}") from e
+        except RecursionError as e:
+            raise LoadError(f"{rel}: YAML 嵌套超过解析深度预算") from e
         out: list[RawFact] = []
+        budget = _Budget()
         for i, node in enumerate(docs):
             if node is None:
                 continue
             facts: list[RawFact] = []
-            _flatten(node, "", rel, i, facts)
+            _flatten(node, "", rel, i, facts, budget=budget)
             prof = _profile_of(facts)
             for f in facts:
                 f.doc_profile = prof
@@ -69,7 +87,7 @@ def _join(prefix: str, seg: str) -> str:
     return prefix + "." + seg
 
 
-def _mapping_entries(node: Any, rel: str, ancestors: frozenset[int]) -> list[tuple[str, Any]]:
+def _mapping_entries(node: Any, rel: str, ancestors: frozenset[int], budget: _Budget) -> list[tuple[str, Any]]:
     """展开 MappingNode 的显式键与无循环 YAML `<<:` 合并键（显式键覆盖合并键）。"""
     explicit: list[tuple[str, Any]] = []
     explicit_keys: set[str] = set()
@@ -93,24 +111,30 @@ def _mapping_entries(node: Any, rel: str, ancestors: frozenset[int]) -> list[tup
                 raise LoadError(f"{rel}:{target.start_mark.line + 1}: YAML 合并键目标必须为映射")
             if id(target) in ancestors:
                 raise LoadError(f"{rel}:{target.start_mark.line + 1}: 不支持循环 YAML 别名")
-            for mk, mval in _mapping_entries(target, rel, ancestors | {id(target)}):
+            budget.visit(len(ancestors))
+            for mk, mval in _mapping_entries(target, rel, ancestors | {id(target)}, budget):
                 if mk not in explicit_keys and mk not in merged:
                     merged[mk] = mval
     return [*merged.items(), *explicit]
 
 
-def _flatten(node, prefix: str, rel: str, doc: int, out: list[RawFact], ancestors: frozenset[int] = frozenset()) -> None:
+def _flatten(node, prefix: str, rel: str, doc: int, out: list[RawFact], ancestors: frozenset[int] = frozenset(),
+             budget: _Budget | None = None) -> None:
+    if budget is None:
+        budget = _Budget()
+    budget.visit(len(ancestors), isinstance(node, yaml.ScalarNode)
+                 or isinstance(node, yaml.SequenceNode) and not node.value)
     if id(node) in ancestors:
         raise LoadError(f"{rel}:{node.start_mark.line + 1}: 不支持循环 YAML 别名")
     ancestors = ancestors | {id(node)}
     if isinstance(node, yaml.MappingNode):
-        for k_str, v in _mapping_entries(node, rel, ancestors):
-            _flatten(v, _join(prefix, k_str), rel, doc, out, ancestors)
+        for k_str, v in _mapping_entries(node, rel, ancestors, budget):
+            _flatten(v, _join(prefix, k_str), rel, doc, out, ancestors, budget)
     elif isinstance(node, yaml.SequenceNode):
         if not node.value:
             out.append(RawFact(prefix, "", rel, node.start_mark.line + 1, doc))
         for i, v in enumerate(node.value):
-            _flatten(v, f"{prefix}[{i}]", rel, doc, out, ancestors)
+            _flatten(v, f"{prefix}[{i}]", rel, doc, out, ancestors, budget)
     elif isinstance(node, yaml.ScalarNode):
         val = "" if node.tag == "tag:yaml.org,2002:null" and node.style is None else str(node.value)
         out.append(RawFact(prefix, val, rel, node.start_mark.line + 1, doc))

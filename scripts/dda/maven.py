@@ -174,7 +174,7 @@ class MavenIndex:
                 continue
             visited.add((current, excluded))
             for coord, optional, exclusions, scope in self.dependencies(current):
-                if coord[:2] in excluded or (depth and (optional or scope == "provided")):
+                if self._is_excluded(coord[0], coord[1], excluded) or (depth and (optional or scope == "provided")):
                     continue
                 candidates = [name for name in self.xml if self.coordinate(name) == coord and all(coord)]
                 if len(candidates) == 1:
@@ -187,6 +187,10 @@ class MavenIndex:
                     self.issues.append((rel, f"仓内依赖 {coord} 版本缺失或不匹配，未假定可见"))
         self._visible[rel] = result
         return result
+
+    @staticmethod
+    def _is_excluded(group: str | None, art: str | None, excluded: frozenset) -> bool:
+        return any(eg in (None, "*", group) and ea in (None, "*", art) for eg, ea in excluded)
 
     def has_dependency(
         self,
@@ -204,14 +208,6 @@ class MavenIndex:
                 return False
             return art in artifact_ids or any(art.startswith(p) for p in prefixes)
 
-        def _is_excluded(group: str | None, art: str | None, excluded: frozenset) -> bool:
-            for eg, ea in excluded:
-                g_ok = eg in (None, "*") or eg == group
-                a_ok = ea in (None, "*") or ea == art
-                if g_ok and a_ok:
-                    return True
-            return False
-
         pending: list[tuple[str, frozenset, int]] = [(rel, frozenset(), 0)]
         visited: set[tuple[str, frozenset]] = set()
         while pending:
@@ -221,7 +217,7 @@ class MavenIndex:
             visited.add((current, excluded))
             for coord, optional, exclusions, scope in self.dependencies(current):
                 group, art = coord[0], coord[1]
-                if _is_excluded(group, art, excluded) or (depth and (optional or scope == "provided")):
+                if self._is_excluded(group, art, excluded) or (depth and (optional or scope == "provided")):
                     continue
                 if _matches(art):
                     return True

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 import traceback
@@ -15,12 +16,13 @@ from .interval import INF, Interval
 from .model import stable_id
 from .pipeline import ScanResult, discover_all_profiles, run_scan
 from .report import build_json_report, render_json, render_markdown
+from .redact import redact_raw, redact_text, redact_value, scrub_json
 
 
 def _default_out_dir(repo: Path, cmd: str) -> Path:
     """默认报告输出至系统临时目录，避免在被审查业务仓库内写入文件。"""
     tag = stable_id(repo.as_posix(), n=8)
-    return Path(tempfile.gettempdir()) / "deadline-debt-auditor" / f"{repo.name}-{tag}" / cmd
+    return Path(tempfile.mkdtemp(prefix=f"dda-{tag}-")) / cmd
 
 
 def _add_common_scan_args(p: argparse.ArgumentParser, *, include_dump_stage: bool = True) -> None:
@@ -88,11 +90,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _write_outputs(out_dir: Path, fmts: set[str], md: str, jdata: dict, stem: str = "report") -> None:
+    if out_dir.is_symlink() or getattr(out_dir, "is_junction", lambda: False)():
+        raise ValueError(f"输出目录是符号链接，拒绝写入: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
+    outputs = []
     if "md" in fmts:
-        (out_dir / f"{stem}.md").write_text(md, encoding="utf-8")
+        outputs.append((out_dir / f"{stem}.md", md))
     if "json" in fmts:
-        (out_dir / f"{stem}.json").write_text(render_json(jdata), encoding="utf-8")
+        outputs.append((out_dir / f"{stem}.json", render_json(jdata)))
+    if any(path.is_symlink() for path, _ in outputs):
+        raise ValueError("输出文件是符号链接，拒绝覆盖")
+    for path, content in outputs:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags, 0o644), "w", encoding="utf-8") as output:
+            output.write(content)
 
 
 def _dump_stage(res: ScanResult, stage: str) -> str:
@@ -110,7 +121,8 @@ def _dump_stage(res: ScanResult, stage: str) -> str:
         }
     elif stage == "resolved":
         payload = {
-            s.name: {p.key: {"value": p.raw, "file": p.file, "line": p.line} for p in s.props.entries.values()}
+            s.name: {p.key: {"value": redact_value(p.key, p.raw), "file": p.file, "line": p.line}
+                     for p in s.props.entries.values()}
             for s in ctx.services.values()
         }
     elif stage == "graph":
@@ -122,7 +134,7 @@ def _dump_stage(res: ScanResult, stage: str) -> str:
         payload = [c.to_json() for c in res.chains]
     else:
         payload = [res.metrics_map[c.id].to_json() for c in res.chains]
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    return json.dumps(scrub_json(payload), ensure_ascii=False, indent=2)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -246,14 +258,14 @@ def main(argv: list[str] | None = None) -> int:
                 for ch in matches:
                     cm = res.metrics_map[ch.id]
                     p_str = " -> ".join(res.ctx.graph.nodes[n].name for n in ch.nodes)
-                    print(f"=== 链 {ch.id} [{ch.method_class}]: {p_str} ===")
+                    print(redact_text(f"=== 链 {ch.id} [{ch.method_class}]: {p_str} ==="))
                     for line in cm.formula_trace:
-                        print(" ", line)
+                        print(" ", redact_text(line))
                     print("关联证据:")
                     for eid in ch.edges:
                         ed = res.ctx.graph.edges[eid]
                         for ev in ed.evidence:
-                            print(f"  - [{ed.client_name}] {ev.loc}: {ev.raw}")
+                            print(redact_text(f"  - [{ed.client_name}] {ev.loc}: {redact_raw(ev.key, ev.raw)}"))
                 return 0
             if args.edge:
                 edge_matches = [e for e in res.ctx.graph.edges.values() if args.edge in e.id or args.edge == e.client_name]
@@ -261,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"未找到边: {args.edge}", file=sys.stderr)
                     return 3
                 for edge_item in edge_matches:
-                    print(json.dumps(edge_item.to_json(), ensure_ascii=False, indent=2))
+                    print(json.dumps(scrub_json(edge_item.to_json()), ensure_ascii=False, indent=2))
                     print("证据明细:")
                     evs = list(edge_item.evidence)
                     for tv in (edge_item.timeout.connect, edge_item.timeout.read, edge_item.timeout.total_per_attempt, edge_item.timeout.total_deadline):
@@ -270,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
                     for rp in edge_item.retries:
                         evs.extend(rp.evidence)
                     for ev in dict.fromkeys(evs):
-                        print(f"  - {ev.id} @ {ev.loc}: {ev.raw} ({ev.note})")
+                        print(redact_text(f"  - {ev.id} @ {ev.loc}: {redact_raw(ev.key, ev.raw)} ({ev.note})"))
                 return 0
 
         return 3

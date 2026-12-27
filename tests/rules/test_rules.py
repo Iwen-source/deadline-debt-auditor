@@ -43,6 +43,25 @@ def _eval(ctx: ScanContext, chains: list[Chain]):
     return evaluate_rules(ctx, chains, mm)
 
 
+def test_multi_layer_retry_prefers_proven_endpoint_over_larger_uncertain_group():
+    graph = Graph()
+    graph.add_node(Node("a", "SVC", "a"))
+    graph.add_node(Node("b", "SVC", "b"))
+    policies = [RetryPolicy(
+        f"possible-{index}", Interval(1, 3), [], False, False, {"GET"}, "HIGH",
+        SourceKind.EXPLICIT, endpoints=["GET /possible"],
+    ) for index in range(3)]
+    policies.extend(RetryPolicy(
+        f"proven-{index}", Interval.exact(2), [], False, False, {"GET"}, "HIGH",
+        SourceKind.EXPLICIT, endpoints=["GET /proven"],
+    ) for index in range(2))
+    graph.add_edge(Edge("ab", "a", "b", "FEIGN", "client",
+                        [Endpoint("GET", "/possible"), Endpoint("GET", "/proven")], retries=policies))
+    findings = _eval(_mk_ctx(graph), [])
+    finding = next(f for f in findings if f.rule == "MULTI_LAYER_RETRY")
+    assert finding.certainty == "DEFINITE" and finding.gate_eligible
+
+
 def test_budget_overflow_definite_possible_and_negative():
     g = Graph()
     g.add_node(Node("gw:g", "GW", "g"))

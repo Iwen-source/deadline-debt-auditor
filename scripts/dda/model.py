@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from .interval import Interval
+from .redact import redact_raw, redact_text
 
 
 class SourceKind(str, Enum):
@@ -52,9 +53,10 @@ class Evidence:
         return f"{self.file}:{self.line}" if self.line else self.file
 
     def to_json(self) -> dict:
-        d = {"id": self.id, "file": self.file, "line": self.line, "key": self.key, "raw": self.raw[:200]}
+        d = {"id": self.id, "file": self.file, "line": self.line, "key": self.key,
+             "raw": redact_raw(self.key, self.raw)[:200]}
         if self.note:
-            d["note"] = self.note
+            d["note"] = redact_text(self.note)
         return d
 
 

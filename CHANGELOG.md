@@ -2,6 +2,18 @@
 
 本文件记录 `deadline-debt-auditor` 的重要版本变更，遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格。
 
+## [Unreleased]
+
+### 修复
+- 规范化插件打包测试的临时目录，修复 macOS `/var` 符号链接导致的路径误判。
+- 修复显式环境值优先级和 profile 列表整体覆盖；为 YAML 别名展开增加预算，提前校验抑制配置类型，并明确提示尚未支持的 profile include/group/default。
+- 对报告、证据、调试与 explain 输出中的常见密码、令牌及 URL 凭据脱敏；外部目标标识不再包含凭据，保留报告引用一致性。
+- 转义 Markdown 中的用户文本；拒绝通过输出符号链接覆盖其他文件，默认报告使用独立随机临时目录。
+- 修正 Hikari、MyBatis 与 Lettuce 零超时的预算含义。
+- 保留跨 HTTP 方法的下游调用，按各接口分别计算重试与退避，避免叠乘互斥策略；同步规则与求解建议的方法选择。
+- 修复 Feign TimeUnit 单位识别、父接口 Endpoint、默认本包扫描及 Maven 通配排除。
+- 支持 `axios(config)` 与可调用实例的 `(url, config)`，创建 axios 实例时继承全局 defaults 快照，避免产生配置对象的伪请求。
+
 ## [1.4.1] - 2026-12-26
 
 ### 新增

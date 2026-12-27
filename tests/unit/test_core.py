@@ -12,6 +12,7 @@ from dda.model import (
     NON_IDEMPOTENT,
     Chain,
     Edge,
+    Endpoint,
     Node,
     RetryPolicy,
     SourceKind,
@@ -146,6 +147,7 @@ def test_calculator_section_3_5_and_edge_cases():
 
     g.add_edge(Edge(
         id="e_fe_gw", caller="fe:web", callee="gw:gw", kind="FE_GW", client_name="service",
+        endpoints=[Endpoint("GET", "/"), Endpoint("POST", "/")],
         timeout=TimeoutPolicy(total_per_attempt=TimeValue(Interval.exact(10000), SourceKind.EXPLICIT)),
         retries=[RetryPolicy("axios-retry", Interval.exact(2), [], False, False, {"GET"}, "HIGH", SourceKind.EXPLICIT, order=10)],
     ))

@@ -71,9 +71,28 @@ class PropertySet:
     entries: dict = field(default_factory=dict)      # norm -> Prop
     order: list = field(default_factory=list)        # norm 插入顺序
     unresolved: list = field(default_factory=list)
+    _layer_lists: set[str] = field(default_factory=set)
+
+    def begin_layer(self) -> None:
+        self._layer_lists.clear()
 
     def put(self, f: RawFact) -> None:
         n = norm_key(f.key)
+        segments = split_key(f.key)
+        # 一个文档首次写入列表时整表替换；同层后续元素和嵌套列表保序保留。
+        prefixes = [norm_key(".".join(segments[:i])) for i, segment in enumerate(segments)
+                    if segment.startswith("[") and segment[1:-1].isdigit()]
+        for prefix in prefixes:
+            if prefix in self._layer_lists:
+                continue
+            self._layer_lists.add(prefix)
+            for stale in [key for key in self.entries if key == prefix or key.startswith(prefix + ".[")]:
+                del self.entries[stale]
+                self.order.remove(stale)
+        # 空列表被加载为同名空标量，同样应清除低优先级列表内容。
+        for stale in [key for key in self.entries if key.startswith(n + ".[")]:
+            del self.entries[stale]
+            self.order.remove(stale)
         if n not in self.entries:
             self.order.append(n)
         self.entries[n] = Prop(f.key, f.value, f.file, f.line)
@@ -175,12 +194,12 @@ class PropertySet:
         return out, kind, "; ".join(n for n in notes if n)
 
     def _lookup(self, name: str, default: str | None, depth: int):
+        if name in self.env:
+            return str(self.env[name]), SourceKind.EXPLICIT, f"${{{name}}} 取自 .dda.yml env"
         p = self.entries.get(norm_key(name))
         if p is not None:
             v, k, n = self.resolve_placeholders(p.raw, depth + 1)
             return v, k, f"${{{name}}} 取自 {p.file}:{p.line}"
-        if name in self.env:
-            return str(self.env[name]), SourceKind.EXPLICIT, f"${{{name}}} 取自 .dda.yml env"
         if default is not None:
             v, k, n = self.resolve_placeholders(default, depth + 1)
             return v, (SourceKind.UNKNOWN if k == SourceKind.UNKNOWN else SourceKind.PLACEHOLDER_DEFAULT), \
@@ -369,6 +388,7 @@ def build_property_set(owner: str, resource_dir: Path, root: Path, profile: str 
         for base in ("bootstrap", "application"):
             for p in groups.get(base, []):
                 lf = load(p)
+                probe.begin_layer()
                 for f in (lf.facts if lf else []):
                     if f.doc_profile is None:
                         probe.put(f)
@@ -393,20 +413,35 @@ def build_property_set(owner: str, resource_dir: Path, root: Path, profile: str 
         if not lf:
             continue
         used_files.append(lf.rel)
-        for f in lf.facts:
-            if f.doc_profile is None:
-                ps.put(f)
-        for f in lf.facts:
-            if f.doc_profile is not None and _profile_match(f.doc_profile, active):
+        for conditional in (False, True):
+            docs_seen: set[int] = set()
+            for f in lf.facts:
+                if (f.doc_profile is not None) != conditional or not _profile_match(f.doc_profile, active):
+                    continue
+                if f.doc_index not in docs_seen:
+                    docs_seen.add(f.doc_index)
+                    ps.begin_layer()
                 ps.put(f)
     for p in extra_files:
         lf = load(p)
         if not lf:
             continue
         used_files.append(lf.rel)
+        docs_seen = set()
         for f in lf.facts:
             if _profile_match(f.doc_profile, active):
+                if f.doc_index not in docs_seen:
+                    docs_seen.add(f.doc_index)
+                    ps.begin_layer()
                 ps.put(f)
+    profile_features = [p for key, p in ps.entries.items()
+                        if key.startswith("spring.profiles.include") or key.startswith("spring.profiles.group")
+                        or key == "spring.profiles.default"]
+    if profile_features or any(key in env for key in ("SPRING_PROFILES_ACTIVE", "SPRING_PROFILES_DEFAULT")):
+        unresolved.append(Unresolved(
+            "BLINDSPOT", f"{owner}: spring.profiles include/group/default 或环境变量驱动的 profile 尚未解析，需显式 --profile 核对",
+            [Evidence(p.file, p.line, p.key, f"{p.key}={p.raw}") for p in profile_features],
+        ))
     return ps, active, used_files, unresolved, degraded
 
 

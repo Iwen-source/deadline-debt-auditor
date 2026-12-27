@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .javasrc import JavaFile, ann, literal, split_top, parse_args
+from .javasrc import JavaFile, Member, ann, literal, split_top, parse_args
 from .model import Evidence, Unresolved
 
 Language: Any = None
@@ -232,6 +232,77 @@ class JavaIndex:
                           Evidence(jf.rel, call.start_point.row+1, f"call {name}.{method_name}", self.text(call))))
         return calls
 
+    def inherited_methods(self, jf: JavaFile, member: Member, visible: dict):
+        """按擦除后的参数类型合并接口方法；无法证明的继承关系保留为缺口。"""
+        gaps: list[str] = []
+
+        def signature(source, method):
+            params = []
+            for param in method.child_by_field_name("parameters").named_children:
+                ptype = param.child_by_field_name("type")
+                if ptype is None and param.type == "spread_parameter":
+                    ptype = next((c for c in param.named_children if c.type != "modifiers"), None)
+                raw = re.sub(r"<.*>|\s+", "", self.text(ptype))
+                suffix = "[]" * raw.count("[]")
+                raw = raw.replace("[]", "")
+                resolved = self.resolve(source, raw, visible)
+                imported = next((i for i in source.imports if i.endswith("." + raw)), raw)
+                raw = resolved or imported
+                if raw.startswith("java.lang."):
+                    raw = raw[len("java.lang."):]
+                if param.type == "spread_parameter":
+                    suffix += "[]"
+                suffix += self.text(param.child_by_field_name("dimensions")).replace(" ", "")
+                params.append(raw + suffix)
+            return self.text(method.child_by_field_name("name")), tuple(params)
+
+        def collect(source, declaration, seen):
+            fqcn = source.qualified_name(declaration)
+            if fqcn in seen or len(seen) >= 32:
+                gaps.append(f"Feign接口继承存在循环或深度超限: {fqcn}")
+                return {}
+            ast = self.type_ast(source, declaration)
+            if ast is None:
+                if "extends" in declaration.header:
+                    gaps.append(f"无法解析Feign父接口: {fqcn}")
+                return {(m.name, (m.params,)): [(source, declaration, m)]
+                        for m in declaration.members if m.kind == "method"}
+            result: dict[tuple, list[tuple[JavaFile, Member, Member]]] = {}
+            extends = next((n for n in ast.named_children if n.type == "extends_interfaces"), None)
+            if extends is not None:
+                for parent in extends.named_children[0].named_children:
+                    raw = self.text(parent)
+                    if "<" in raw:
+                        gaps.append(f"Feign父接口泛型参数替换尚未建模: {fqcn} extends {raw}")
+                    name = self.resolve(source, re.sub(r"<.*>", "", raw), visible)
+                    if name is None:
+                        gaps.append(f"无法唯一解析Feign父接口: {fqcn} extends {raw}")
+                        continue
+                    _, parent_source, parent_type = visible[name][0]
+                    for key, methods in collect(parent_source, parent_type, seen | {fqcn}).items():
+                        for item in methods:
+                            values = result.setdefault(key, [])
+                            if item not in values:
+                                values.append(item)
+            body = ast.child_by_field_name("body")
+            for method in body.named_children if body else []:
+                if method.type != "method_declaration":
+                    continue
+                params = re.sub(r"\s+", "", self.text(method.child_by_field_name("parameters"))[1:-1])
+                matches = [m for m in declaration.members if m.kind == "method"
+                           and m.name == self.text(method.child_by_field_name("name"))
+                           and re.sub(r"\s+", "", m.params) == params
+                           and method.start_point.row + 1 <= m.line <= method.end_point.row + 1]
+                if len(matches) == 1:
+                    result[signature(source, method)] = [(source, declaration, matches[0])]
+            return result
+
+        methods = collect(jf, member, frozenset())
+        for key, values in methods.items():
+            if len(values) > 1:
+                gaps.append(f"Feign多个父接口声明同一方法，映射选择待核对: {member.name}.{key[0]}")
+        return [item for values in methods.values() for item in values], list(dict.fromkeys(gaps))
+
     def registration(self, files, fqcn, visible):
         result = []
         for jf in files:
@@ -262,7 +333,7 @@ class JavaIndex:
                     resolved = self.resolve(jf, name, visible)
                     if resolved:
                         packages.append(resolved.rsplit(".", 1)[0])
-            if not packages and not args:
+            if not packages and not any(key in args for key in ("basePackages", "value", "basePackageClasses", "clients")):
                 packages = [jf.package]
             hit = any(fqcn.startswith(package + ".") if package else "." not in fqcn for package in packages)
         return hit

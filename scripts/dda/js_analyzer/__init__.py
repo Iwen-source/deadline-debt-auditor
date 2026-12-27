@@ -76,7 +76,8 @@ class FrontendAnalyzer:
         if index >= 3000:
             st.gap(None, None, "DYNAMIC_CODE", "前端函数分析数量达到上限")
         for inst in st.instances:
-            if not inst.used:
+            # 全局默认配置不表示实际声明或调用了客户端。
+            if not inst.used and inst is not st.global_axios_instance:
                 # 只声明客户端时仍提供配置盘点；关联不明会保持 partial。
                 self.binder.record_request(
                     inst, UNKNOWN, None, {}, inst.node, inst.module

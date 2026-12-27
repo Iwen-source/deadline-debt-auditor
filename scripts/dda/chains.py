@@ -48,6 +48,17 @@ def _edge_supports_mc(edge: Edge, mc: str) -> bool:
     return mc in known
 
 
+def chain_edge_method_class(chain: Chain, graph: Graph, index: int) -> str | None:
+    """入口与网关转发沿用请求方法；服务发起的下游调用使用自己的方法。"""
+    if index == 0:
+        return chain.method_class
+    edge = graph.edges[chain.edges[index]]
+    previous = graph.edges[chain.edges[index - 1]]
+    if graph.nodes[edge.caller].kind == "GW" and previous.kind in ("FE_GW", "FE_SVC"):
+        return chain.method_class
+    return None
+
+
 def _path_matches(pattern: str, path: str) -> bool:
     """匹配常见 Gateway Path 模式（支持含嵌套量词的正则变量如 {id:[0-9]{1,5}}），不把单段通配符扩展成任意子路径。"""
     if pattern.endswith('/**') and path == pattern[:-3]:
@@ -165,14 +176,15 @@ def build_chains(
             for nid in nodes[:-1] if nid in graph.nodes
         )
         for mc in METHOD_CLASSES:
-            # 沿路径截断到该 mc 支持的最远位置
+            # 方法类约束入口；下游服务可用不同 HTTP 方法发起独立请求。
             sub_nodes = [nodes[0]]
             sub_edges: list[str] = []
             sub_cyc = is_cyc
             note = ""
             for i, eid in enumerate(edges):
                 e = graph.edges[eid]
-                if not _edge_supports_mc(e, mc):
+                forwarded = i > 0 and graph.nodes[e.caller].kind == "GW" and graph.edges[edges[i - 1]].kind in ("FE_GW", "FE_SVC")
+                if (i == 0 or forwarded) and not _edge_supports_mc(e, mc):
                     sub_cyc = False
                     note = f"边 {e.client_name} 无 {mc} 方法，路径在此终止"
                     break

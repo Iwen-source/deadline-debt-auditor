@@ -86,7 +86,7 @@ spring:
       routes:
         - id: r1
           uri: lb://order
-          predicates: [Path=/api/**]
+          predicates: [Path=/api/**, Method=GET]
           filters: [Retry=2]
 """)
     _write(work_tmp, "order/src/main/resources/application.yml", """

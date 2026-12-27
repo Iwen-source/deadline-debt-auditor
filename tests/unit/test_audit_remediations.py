@@ -247,6 +247,8 @@ def test_p0_2_possible_finding_never_promotes_to_definite_and_preserves_fork_evi
 
 
 def test_p0_2_definite_replaces_possible_without_pollution_and_retains_forked_overflow():
+    from dda.model import Endpoint
+
     # 1. 同边分叉 BUDGET_OVERFLOW：gw->ord 同时走 ord->prod(3500ms) 与 ord->inv(4500ms)，两份证据与信息均保留
     g = Graph()
     g.add_node(Node("gw:g", "GW", "g"))
@@ -308,7 +310,7 @@ def test_p0_2_definite_replaces_possible_without_pollution_and_retains_forked_ov
     assert set(bo[0].chain_ids) == {"c_prod", "c_inv"}
     assert "3700" in bo[0].message and "4700" in bo[0].message
 
-    # 2. 先 MED/POSSIBLE 后 MED/DEFINITE 合并：无“待核实的候选风险：”污染且 assumptions == []
+    # 2. 明确 GET，先 MED/POSSIBLE 后 MED/DEFINITE 合并：无候选前缀污染。
     g2 = Graph()
     g2.add_node(Node("gw:g", "GW", "g"))
     g2.add_node(Node("svc:ord", "SVC", "ord"))
@@ -324,6 +326,7 @@ def test_p0_2_definite_replaces_possible_without_pollution_and_retains_forked_ov
                 connect=TimeValue(Interval.exact(200), SourceKind.EXPLICIT),
                 read=TimeValue(Interval.exact(5000), SourceKind.EXPLICIT),
             ),
+            endpoints=[Endpoint("GET", "/")],
             retries=[RetryPolicy("gateway-retry", Interval.exact(2), [], False, False, {"GET"}, "HIGH", SourceKind.EXPLICIT, order=20)],
         )
     )
@@ -608,8 +611,8 @@ def test_p1_2_diff_tracks_user_worst_wall_lo_worsening_and_removed_chain(work_tm
     assert code_lo == 2
 
 
-# ==================== P1-3: chains 截断保留上游缺口与嵌套正则路径 ====================
-def test_p1_3_chains_preserve_upstream_gaps_on_truncation_and_nested_regex_path():
+# ==================== P1-3: 混合方法链保留上游缺口与嵌套正则路径 ====================
+def test_p1_3_chains_preserve_upstream_gaps_across_mixed_methods_and_nested_regex_path():
     from dda.chains import _path_matches, build_chains
     from dda.model import Endpoint
 
@@ -629,9 +632,10 @@ def test_p1_3_chains_preserve_upstream_gaps_on_truncation_and_nested_regex_path(
     chains, _ = build_chains(g)
     idem_chains = [c for c in chains if c.method_class == IDEMPOTENT]
     assert idem_chains
-    # IDEMPOTENT 在 ord->prod 处截断，但上游 gw 处的多路由歧义缺口必须保留
+    # GET 入口可触发下游 POST，完整链仍须保留上游多路由歧义。
     for c in idem_chains:
-        assert c.edges[-1] in ("e_r1", "e_r2")
+        assert c.edges[-2] in ("e_r1", "e_r2")
+        assert c.edges[-1] == "e_post"
         assert any("多个网关路由" in gap for gap in c.analysis_gaps)
 
 

@@ -120,6 +120,15 @@ def _validate(cfg: dict) -> None:
             raise ValueError(f"{key} 必须是字符串列表")
     if not isinstance(cfg["suppress"], list) or any(not isinstance(v, dict) for v in cfg["suppress"]):
         raise ValueError("suppress 必须是映射列表")
+    for item in cfg["suppress"]:
+        for key in ("rule", "reason", "edge"):
+            if key in item and item[key] is not None and not isinstance(item[key], str):
+                raise ValueError(f"suppress.{key} 必须是字符串")
+        if not str(item.get("rule") or "").strip():
+            raise ValueError("suppress.rule 必须是非空字符串")
+    for key, value in cfg["env"].items():
+        if not isinstance(key, str) or not isinstance(value, (str, int, float, bool)):
+            raise ValueError("env 必须使用字符串键和标量值")
     for key in ("profile", "frontend_mode"):
         if cfg[key] is not None and not isinstance(cfg[key], str):
             raise ValueError(f"{key} 必须是字符串")

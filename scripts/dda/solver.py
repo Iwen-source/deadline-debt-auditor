@@ -7,9 +7,10 @@ from dataclasses import dataclass, field
 
 from .graph import Graph, ScanContext
 from .calculator import compute_chain, compute_node_resources
+from .chains import chain_edge_method_class
 from .analysis import chain_analysis_gaps
 from .interval import Interval
-from .model import Chain, ChainMetrics, RetryPolicy, SourceKind, TimeoutPolicy, TimeValue
+from .model import Chain, ChainMetrics, RetryPolicy, SourceKind, TimeoutPolicy, TimeValue, method_class
 
 
 @dataclass
@@ -177,7 +178,12 @@ def solve_for_chains(
             callee = ctx.graph.nodes[edge.callee]
 
             cur_n = int(em.attempts.hi) if not em.attempts.has_inf else 1
-            if i == chosen_idx and ch.method_class == "IDEMPOTENT" and edge.kind not in ("FE_GW", "FE_SVC"):
+            edge_mc = chain_edge_method_class(ch, ctx.graph, i)
+            endpoint_classes = {method_class(endpoint.method) for endpoint in edge.endpoints} or {ch.method_class}
+            idempotent = edge_mc == "IDEMPOTENT" or (
+                edge_mc is None and endpoint_classes == {"IDEMPOTENT"}
+            )
+            if i == chosen_idx and idempotent and edge.kind not in ("FE_GW", "FE_SVC"):
                 sug_n = min(cur_n, 3)
             else:
                 sug_n = 1

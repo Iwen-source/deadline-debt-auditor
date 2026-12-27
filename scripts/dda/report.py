@@ -15,6 +15,16 @@ from .model import (
     SourceKind,
 )
 from .solver import ChainSolveResult
+from .redact import redact_text, scrub_json
+
+
+def _md(text: object) -> str:
+    """用户文本只占一行，避免表格分隔符和 Markdown 结构注入。"""
+    value = str(text).replace("\\", "\\\\")
+    for char in ("|", "`", "[", "]", "<", ">"):
+        value = value.replace(char, "\\" + char)
+    return " ".join(value.splitlines())
+
 
 ASSUMPTIONS = [
     "A1 最坏情况取“下游慢失败”：每次尝试均耗尽本层单次超时上限或被调方最坏工作时长。",
@@ -121,11 +131,11 @@ def build_json_report(
         data["profile_comparison"] = profile_comparison
     if not deterministic:
         data["generated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
-    return data
+    return scrub_json(data)
 
 
 def render_json(data: dict) -> str:
-    return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=False) + "\n"
+    return json.dumps(scrub_json(data), ensure_ascii=False, indent=2, sort_keys=False) + "\n"
 
 
 def render_markdown(
@@ -210,7 +220,7 @@ def render_markdown(
         lines.append("- **Top 风险链路**:")
         for c in ranked[:5]:
             m = metrics_map[c.id]
-            p_str = " → ".join(ctx.graph.nodes[n].name for n in c.nodes)
+            p_str = " → ".join(_md(ctx.graph.nodes[n].name) for n in c.nodes)
             lines.append(
                 f"  - `{c.id}` [{c.method_class}] {p_str}：模型耗时 **{m.user_worst.fmt()}**，"
                 f"潜在放大 **{m.amplification.fmt('x')}**，取消未传播时剩余工作 **{m.max_zombie.fmt()}**"
@@ -227,7 +237,7 @@ def render_markdown(
         lines.append("|---|---|---|---|---|---|---|---|---|")
         for c in ranked:
             m = metrics_map[c.id]
-            p_str = " → ".join(ctx.graph.nodes[n].name for n in c.nodes)
+            p_str = " → ".join(_md(ctx.graph.nodes[n].name) for n in c.nodes)
             notes = []
             if c.has_siblings:
                 notes.append("含兄弟调用(下界)")
@@ -236,7 +246,7 @@ def render_markdown(
             if c.truncated_depth:
                 notes.append("深度截断")
             if c.note:
-                notes.append(c.note)
+                notes.append(_md(c.note))
             if chain_analysis_gaps(ctx, c):
                 notes.append("证据不足，不生成精确预算")
             if any(len(ctx.graph.nodes[nid].resources) >= 2 for nid in c.nodes if nid in ctx.graph.nodes):
@@ -255,18 +265,18 @@ def render_markdown(
         lines.append("")
         for c in ranked[:10]:
             m = metrics_map[c.id]
-            p_str = " → ".join(ctx.graph.nodes[n].name for n in c.nodes)
+            p_str = " → ".join(_md(ctx.graph.nodes[n].name) for n in c.nodes)
             lines.append(f"### 链 `{c.id}` [{c.method_class}]：{p_str}")
             lines.append("")
             for gap in chain_analysis_gaps(ctx, c):
-                lines.append(f"- **待核查**：{gap}")
+                lines.append(f"- **待核查**：{_md(gap)}")
             if m.edges:
                 lines.append("| 跳 (Caller → Callee) | 响应上限 / 墙钟上限 | 尝试 N | 退避 B | 调用方观察 Obs(对齐 / 墙钟上界) | 被调方工作 W | 僵尸时长 Z | 并发重复 C | 证据 |")
                 lines.append("|---|---|---|---|---|---|---|---|---|")
                 for em in m.edges:
                     ed = ctx.graph.edges[em.edge_id]
-                    caller = ctx.graph.nodes[ed.caller].name
-                    callee = ctx.graph.nodes[ed.callee].name
+                    caller = _md(ctx.graph.nodes[ed.caller].name)
+                    callee = _md(ctx.graph.nodes[ed.callee].name)
                     evs = _short_evs(ed)
                     rcap_s = em.response_cap.fmt() if em.response_cap is not None else em.cap.fmt()
                     cap_disp = f"{rcap_s} / {em.cap.fmt()}" if em.response_cap is not None and em.response_cap != em.cap else em.cap.fmt()
@@ -276,7 +286,7 @@ def render_markdown(
                         else em.observed.fmt()
                     )
                     lines.append(
-                        f"| {caller} → {callee} (`{ed.client_name}`) | {cap_disp} | {em.attempts.fmt('')} | "
+                        f"| {caller} → {callee} (`{_md(ed.client_name)}`) | {cap_disp} | {em.attempts.fmt('')} | "
                         f"{em.backoff_total.fmt()} | {obs_disp} | {em.callee_work.fmt()} | "
                         f"{em.zombie.fmt()} | {em.concurrent_dup.fmt('')} | {evs} |"
                     )
@@ -291,7 +301,7 @@ def render_markdown(
                             lines.append(f"- 重试条件（`{edge.client_name}`）：{'；'.join(policy.conditions)}。")
             lines.append("```text")
             for tline in m.formula_trace:
-                lines.append(tline)
+                lines.append(_md(tline))
             lines.append("```")
             lines.append("")
 
@@ -304,19 +314,19 @@ def render_markdown(
         for f in active_f:
             cert_tag = " [可能]" if f.certainty == "POSSIBLE" else ""
             ev_locs = ", ".join(dict.fromkeys(e.loc for e in f.evidence if e.file)) or "无文件位置"
-            lines.append(f"- **[{f.severity}] `{f.rule}`{cert_tag}**：{f.message}")
+            lines.append(f"- **[{f.severity}] `{f.rule}`{cert_tag}**：{_md(f.message)}")
             if not f.gate_eligible or f.certainty == "POSSIBLE":
                 lines.append("  - 为什么不确定 / 需确认什么：证据不完整（存在未解析项、网关路由推断绑定、未核实默认值或条件性重试），此项不触发阻断；请结合下方待核查项与源码位置核对实际运行时配置或补充 `.dda.yml`。")
             for assumption in f.assumptions:
-                lines.append(f"  - 待核查：{assumption}")
+                lines.append(f"  - 待核查：{_md(assumption)}")
             lines.append(f"  - 证据：`{ev_locs}`" + (f" | 关联链：{', '.join(f'`{c}`' for c in f.chain_ids[:6])}" if f.chain_ids else ""))
             if f.suggestion:
-                lines.append(f"  - 建议：{f.suggestion}")
+                lines.append(f"  - 建议：{_md(f.suggestion)}")
     if sup_f:
         lines.append("")
         lines.append("### 已抑制项（Suppressed）")
         for f in sup_f:
-            lines.append(f"- ~~[{f.severity}] `{f.rule}`：{f.message}~~ — 理由：{f.suppress_reason}")
+            lines.append(f"- ~~[{f.severity}] `{f.rule}`：{_md(f.message)}~~ — 理由：{_md(f.suppress_reason)}")
     lines.append("")
 
     # 6. SLO 预算建议
@@ -336,7 +346,7 @@ def render_markdown(
                 lines.append("|---|---|---|---|---|---|")
             for ad in sr.edges:
                 lines.append(
-                    f"| {ad.caller} → {ad.callee} | {ad.current_cap_ms} / {ad.current_attempts} / {ad.current_backoff_ms} | "
+                    f"| {_md(ad.caller)} → {_md(ad.callee)} | {ad.current_cap_ms} / {ad.current_attempts} / {ad.current_backoff_ms} | "
                     f"**{ad.suggested_cap_ms} ms** / **{ad.suggested_attempts}** / {ad.suggested_backoff_ms} ms | "
                     f"`{ad.inequality}` | {ad.lower_bound_check} | `{ad.yaml_hint}` |"
                 )
@@ -355,7 +365,7 @@ def render_markdown(
         for u in ctx.unresolved:
             locs = ", ".join(e.loc for e in u.evidence if e.file)
             loc_s = f" (`{locs}`)" if locs else ""
-            lines.append(f"- **[{u.kind}]** {u.message}{loc_s}")
+            lines.append(f"- **[{u.kind}]** {_md(u.message)}{loc_s}")
         for ov in ctx.frontend_overrides:
             lines.append(f"- **[FRONTEND_OVERRIDE]** 前端单次请求覆盖了 timeout：`{ov.raw}` (`{ov.loc}`)")
         # 聚合未匹配的前端相对路径，生成可直接复制的 .dda.yml frontend_targets 引导片段
@@ -410,7 +420,7 @@ def render_markdown(
     for a in ASSUMPTIONS:
         lines.append(f"- {a}")
     lines.append("")
-    return "\n".join(lines)
+    return redact_text("\n".join(lines))
 
 
 def _short_evs(edge) -> str:

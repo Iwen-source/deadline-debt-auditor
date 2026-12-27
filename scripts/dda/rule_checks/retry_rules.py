@@ -1,7 +1,8 @@
 """重试类规则：RETRY_AMPLIFICATION、MULTI_LAYER_RETRY、NON_IDEMPOTENT_RETRY、NO_BACKOFF_JITTER。"""
 from __future__ import annotations
 
-from ..calculator import active_retries
+from ..calculator import active_retries, retry_variants
+from ..chains import chain_edge_method_class
 from ..graph import ScanContext
 from ..model import NON_IDEMPOTENT, Chain, ChainMetrics, Evidence, Finding, method_class
 from .registry import _downgrade, register_rule
@@ -24,7 +25,8 @@ def check_retry_amplification(ctx: ScanContext, chains: list[Chain], metrics_map
         retry_edges = [em.edge_id for em in cm.edges if em.attempts.hi > 1]
         evs: list[Evidence] = []
         for eid in retry_edges:
-            for rp in active_retries(ctx.graph.edges[eid], ch.method_class):
+            edge_mc = chain_edge_method_class(ch, ctx.graph, ch.edges.index(eid))
+            for rp in (rp for variant in retry_variants(ctx.graph.edges[eid], edge_mc) for rp in variant):
                 evs.extend(rp.evidence)
         path_str = " -> ".join(ctx.graph.nodes[n].name for n in ch.nodes)
         out.append(
@@ -51,7 +53,10 @@ def check_multi_layer_retry(ctx: ScanContext, chains: list[Chain], metrics_map: 
     # A) 同一边叠加 ≥2 种重试机制
     for edge in ctx.graph.edges.values():
         for mc in ("IDEMPOTENT", "NON_IDEMPOTENT"):
-            rps = [r for r in active_retries(edge, mc) if r.attempts.hi > 1]
+            variants = [[r for r in variant if r.attempts.hi > 1] for variant in retry_variants(edge, mc)]
+            # 仅相同 Endpoint 上实际叠加的策略才构成多层重试。
+            rps = max(variants, key=lambda policies: (sum(policy.attempts.lo > 1 for policy in policies) >= 2,
+                                                       len(policies)))
             if len(rps) >= 2:
                 cert = "DEFINITE" if sum(1 for r in rps if r.attempts.lo > 1) >= 2 else "POSSIBLE"
                 sev = "MED" if cert == "DEFINITE" else "LOW"
@@ -86,7 +91,8 @@ def check_multi_layer_retry(ctx: ScanContext, chains: list[Chain], metrics_map: 
             for em in r_ems:
                 ed = ctx.graph.edges[em.edge_id]
                 parts.append(f"{ctx.graph.nodes[ed.caller].name}->{ctx.graph.nodes[ed.callee].name}(N={em.attempts.fmt('')})")
-                for r in active_retries(ed, ch.method_class):
+                edge_mc = chain_edge_method_class(ch, ctx.graph, ch.edges.index(em.edge_id))
+                for r in (r for variant in retry_variants(ed, edge_mc) for r in variant):
                     chain_evs.extend(r.evidence)
             out.append(
                 Finding(

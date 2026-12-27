@@ -81,8 +81,12 @@ def resolve_time(
     elif kind == "int_ms":
         ctx.unit_checks.append(("int_ms", val, ev, owner_id))
 
-    if val == 0 and default_id == "axios.timeout":
+    if val == 0 and default_id in ("axios.timeout", "mybatis.default-statement-timeout", "redis.lettuce.timeout"):
         return TimeValue(Interval.unbounded((ev.id,)), SourceKind.UNBOUNDED, [ev], "0 表示不设超时")
+    if val == 0 and default_id == "hikari.connection-timeout":
+        # HikariConfig.setConnectionTimeout(0) 使用 Integer.MAX_VALUE 毫秒。
+        return TimeValue(Interval.exact(2147483647, (ev.id,)), res.source, [ev],
+                         "Hikari 将 0 转换为 Integer.MAX_VALUE 毫秒")
 
     note = "; ".join(x for x in (res.note, u_note) if x)
     return TimeValue(Interval.exact(val, (ev.id,)), res.source, [ev], note)
@@ -158,7 +162,8 @@ def ensure_target_node(ctx: ScanContext, target_name: str | None, url: str | Non
                 svc = ctx.service_by_port(parsed.port)
                 if svc:
                     return svc.node_id
-            ext_name = parsed.netloc or url
+            # 凭据不定义调用目标，也不能进入节点标识；同一主机端口归并为同一目标。
+            ext_name = parsed.netloc.rsplit("@", 1)[-1] or url
     else:
         ext_name = target_name or "unknown"
 

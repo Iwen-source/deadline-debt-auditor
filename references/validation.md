@@ -79,6 +79,12 @@ Client 只合成网络响应以避免访问外网；注册、装配、配置绑�
 
 ## 已知边界
 
+2026-12-27 仓库审计新增回归覆盖：混合 HTTP 方法的完整下游链与互斥 Endpoint 重试、Feign 时间单位与接口继承、默认扫描范围、Maven 通配排除、axios 可调用入口及 defaults 快照、分层列表覆盖与显式环境优先级、YAML 展开预算、配置类型和敏感输出。插件打包回归在目录链接下也要保持实际安装路径一致。
+
+资源零超时根据上游实现分别建模：[HikariCP 5.1.0 的 setConnectionTimeout](https://github.com/brettwooldridge/HikariCP/blob/HikariCP-5.1.0/src/main/java/com/zaxxer/hikari/HikariConfig.java) 将 0 转换为 `Integer.MAX_VALUE` 毫秒；[JDBC Statement.setQueryTimeout](https://docs.oracle.com/en/java/javase/17/docs/api/java.sql/java/sql/Statement.html#setQueryTimeout(int)) 的 0 表示不设置查询超时；[Lettuce Futures.awaitOrCancel](https://github.com/redis/lettuce/blob/main/src/main/java/io/lettuce/core/internal/Futures.java) 在超时值为 0 时跳过有时限的等待。这里描述模型等待上限，不表示真实请求一定会等待到上限。
+
+Feign 父接口泛型参数替换、无法唯一解析的父接口与继承冲突保留明确分析缺口。Spring profile include/group/default 未完整展开时会提示 `BLINDSPOT`。`scan --slo` 的求解建议和 `diff --slo` 的变更门禁采用 README 中说明的不同契约。
+
 当前分析是有界静态解释，不能完整理解任意 JS 程序、反射、所有框架装饰器、动态注入和配置中心最终状态。Maven profiles / 外部父模型、动态 setter、复杂循环及未支持客户端可能需要人工补证据。
 
 `complete` 只表示已完成受支持输入的扫描。发布或集成时应同时检查正例检出、误报、未解析项、证据和真实执行对照，不能只看测试总数或“没有 HIGH”。

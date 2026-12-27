@@ -14,6 +14,7 @@ from .model import SEVERITY_ORDER, Evidence, Finding, Unresolved
 from .analysis import chain_analysis_gaps
 from .pipeline import ScanResult, run_scan, discover_all_profiles
 from .report import scan_status
+from .redact import redact_text, scrub_json
 
 
 class DiffError(RuntimeError):
@@ -452,4 +453,4 @@ def _compare_results(
         for f in resolved_f:
             lines.append(f"- **[RESOLVED][{f.severity}] `{f.rule}`**：{f.message}")
         lines.append("")
-    return data, "\n".join(lines), exit_code
+    return scrub_json(data), redact_text("\n".join(lines)), exit_code

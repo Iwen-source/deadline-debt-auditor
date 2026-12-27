@@ -351,6 +351,10 @@ GitHub Actions 在 Linux / Windows / macOS、Python 3.10 / 3.13 上运行测试�
 
 默认 `--fail-on high`；`--fail-on none` 不消除分析不完整的警告。接入 CI 时先保存报告、完成项目级验收，再决定哪些退出码阻断。
 
+`scan --slo` 输出预算求解建议，求解结果 `INFEASIBLE` 本身不改变扫描退出码；应同时检查报告的 `solver` 字段。需要比较改动是否引入或恶化确定 SLO 超限时，使用 `diff --slo`。
+
+Spring `profiles.include/group/default` 尚未完整展开；发现这些设置时会报告 `BLINDSPOT`。请使用显式 `--profile` 核对实际生效环境。报告与调试输出会遮蔽常见敏感字段及 URL 凭据；分享前仍应核对项目特有的敏感内容。
+
 ### JSON Schema 1.2 → 1.3 迁移说明（v1.3.0）
 
 - `schema_version` 由 `"1.2"` 递增至 `"1.3"`，下游消费方应显式校验该字段。

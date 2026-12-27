@@ -22,6 +22,8 @@ MAPPING_METHODS = {
     "PatchMapping": "PATCH",
 }
 TIMEUNIT_MS = {
+    "DAYS": 86400000.0,
+    "HOURS": 3600000.0,
     "MILLISECONDS": 1.0,
     "SECONDS": 1000.0,
     "MINUTES": 60000.0,
@@ -74,7 +76,11 @@ def extract_feign(ctx: ScanContext) -> None:
                     binding = "UNKNOWN"
                     gaps = [*gaps, f"Feign {key} 表达式无法静态求值"]
             callee = ensure_target_node(ctx, None if raw_url or dynamic_url else raw_name, raw_url, ev)
-            endpoints, idem_evs = _extract_endpoints(ctx, jf, t, base_path, markers)
+            methods, inheritance_gaps = java_index.inherited_methods(jf, t, visible)
+            endpoints, idem_evs = _extract_endpoints(ctx, jf, t, base_path, markers, methods)
+            if inheritance_gaps:
+                binding = "UNKNOWN"
+                gaps = [*gaps, *inheritance_gaps]
 
             # YAML 配置：contextId -> name -> default
             conn_res = _first_client_prop(ctx, svc, [ctx_id, raw_name, "default"], "connect-timeout")
@@ -201,11 +207,13 @@ def _first_client_prop(ctx: ScanContext, svc: Service, names: list[str | None], 
     return None
 
 
-def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str, markers: list[str]):
+def _extract_endpoints(ctx: ScanContext, jf: JavaFile, t: Member, base_path: str, markers: list[str],
+                       methods: list[tuple[JavaFile, Member, Member]] | None = None):
     eps: list[Endpoint] = []
     idem_evs: list[Evidence] = []
     # 检查项目内或接口头幂等标记
-    for m in t.members:
+    method_sources = methods if methods is not None else [(jf, t, m) for m in t.members]
+    for jf, t, m in method_sources:
         if m.kind != "method":
             continue
         method_idem_evs: list[Evidence] = []
@@ -325,7 +333,7 @@ def _eval_num(expr: str) -> float | None:
 
 def _unit_mul(expr: str) -> float | None:
     for k, mul in TIMEUNIT_MS.items():
-        if k in expr:
+        if re.fullmatch(rf"(?:java\.util\.concurrent\.)?(?:TimeUnit\.)?{k}", re.sub(r"\s+", "", expr)):
             return mul
     return None
 

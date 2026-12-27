@@ -278,22 +278,18 @@ class ExecutionTracker:
                 if (args and isinstance(args[0], dict))
                 else ({} if not args else {"*": UNKNOWN})
             )
+            # create 在创建时合并全局默认值，后续全局修改不影响已有实例。
+            cfg_dict = {**st.default_instance(mod).config, **cfg_dict}
             inst = Instance(mod, name or "default", cfg_dict, n)
             st.instances.append(inst)
             return inst
         if isinstance(obj, Instance) and prop in _HTTP_METHODS:
             self._call_axios_method(obj, prop, args, n, mod)
             return UNKNOWN
+        if target == ("builtin", "axios"):
+            target = st.default_instance(mod)
         if isinstance(target, Instance):
-            config = args[0] if args and isinstance(args[0], dict) else {"*": UNKNOWN}
-            self.binder.record_request(
-                target,
-                config.get("url", UNKNOWN),
-                config.get("method", "GET"),
-                config,
-                n,
-                mod,
-            )
+            self._call_axios_method(target, "request", args, n, mod)
             return UNKNOWN
         if target == ("builtin", "axiosRetry"):
             self._retry.handle_axios_retry_call(n, args, args_node, env, mod)
@@ -314,10 +310,15 @@ class ExecutionTracker:
     def _call_axios_method(
         self, inst: Instance, prop: str, args: list[Any], n: Any, mod: Module
     ) -> None:
+        url: Any
         if prop == "request":
-            config = args[0] if args and isinstance(args[0], dict) else {"*": UNKNOWN}
-            url = config.get("url", UNKNOWN)
-            method = config.get("method", "GET")
+            if args and isinstance(args[0], str):
+                config = args[1] if len(args) > 1 else {}
+                url = args[0]
+            else:
+                config = args[0] if args and isinstance(args[0], dict) else {"*": UNKNOWN}
+                url = config.get("url", UNKNOWN)
+            method = config.get("method", "GET") if isinstance(config, dict) else UNKNOWN
         else:
             index = 2 if prop in ("post", "put", "patch") else 1
             config = args[index] if len(args) > index else {}

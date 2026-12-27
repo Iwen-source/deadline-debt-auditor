@@ -1,9 +1,12 @@
 """嵌套最坏耗时计算器（双口径与区间算术见 references/formulas.md）。纯函数、无 I/O。"""
 from __future__ import annotations
 
+from dataclasses import replace
+
+from .chains import chain_edge_method_class
 from .graph import Graph
 from .interval import INF, Interval
-from .model import Chain, ChainMetrics, Edge, EdgeMetrics, Node, RetryPolicy, SourceKind
+from .model import Chain, ChainMetrics, Edge, EdgeMetrics, Endpoint, Node, RetryPolicy, SourceKind, method_class
 
 
 def _backoff_sum(rp: RetryPolicy, attempts: Interval) -> Interval:
@@ -117,6 +120,90 @@ def active_retries(edge: Edge, mc: str) -> list[RetryPolicy]:
     return sorted(active, key=lambda r: r.order, reverse=True)
 
 
+def retry_variants(edge: Edge, mc: str | None = None) -> list[list[RetryPolicy]]:
+    """分别计算互斥 Endpoint 的重试，避免把不同接口策略相乘。"""
+    variants: list[list[RetryPolicy]] = []
+    seen: set[tuple[int, ...]] = set()
+    methods = {"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "POST", "PATCH", "TRACE", "CONNECT"}
+    declared: list[Endpoint] = []
+    for policy in edge.retries:
+        methods.update(method.upper() for method in policy.applies_to_methods or [])
+        for label in policy.endpoints or []:
+            method, separator, path = label.partition(" ")
+            if separator:
+                declared.append(Endpoint(None if method == "ANY" else method.upper(), path))
+                if method != "ANY":
+                    methods.add(method.upper())
+    # 缺少 Endpoint 时仍分别考虑已知策略作用域；额外保留未命中任何作用域的请求。
+    endpoints = list(edge.endpoints) or [Endpoint(None, ""), *declared]
+    for endpoint in endpoints:
+        for method in (endpoint.method.upper(),) if endpoint.method else sorted(methods):
+            candidate = method_class(method)
+            if candidate is None or (mc is not None and candidate != mc):
+                continue
+            scoped = replace(edge, endpoints=[replace(endpoint, method=method)])
+            policies = [policy for policy in active_retries(scoped, candidate)
+                        if not policy.endpoints or any(
+                            label.partition(" ")[0] in (method, "ANY")
+                            and label.partition(" ")[2] == endpoint.path
+                            for label in policy.endpoints
+                        )]
+            # 未解析控制流策略由 active_retries 每次创建，按机制去重即可。
+            key = tuple(id(policy) if policy.mechanism != "unresolved-control-flow" else -1 for policy in policies)
+            if key not in seen:
+                seen.add(key)
+                variants.append(policies)
+    return variants or [[]]
+
+
+def _retry_work(edge: Edge, policies: list[RetryPolicy], attempt: Interval, wall: Interval):
+    """展开同一接口内的嵌套重试，返回等待、次数、退避及相关证据。"""
+    observed, observed_wall = attempt, wall
+    attempts = Interval.ONE
+    backoff = Interval.ZERO
+    first_backoff = Interval.ZERO
+    sources: list[SourceKind] = []
+    notes: list[str] = []
+    for index, policy in enumerate(policies):
+        sources.append(policy.source)
+        count = policy.attempts
+        delay = _backoff_sum(policy, count)
+        if index == 0 and policy.backoff_ms:
+            first_backoff = policy.backoff_ms[0]
+        backoff = count.mul(backoff) + delay
+        observed = count.mul(observed) + delay
+        observed_wall = count.mul(observed_wall) + delay
+        attempts = attempts.mul(count)
+        if policy.shared_deadline is not None:
+            sources.append(policy.shared_deadline.source)
+            deadline = policy.shared_deadline.interval
+            if backoff.hi > deadline.hi or backoff.lo > deadline.lo:
+                notes.append(f"{policy.mechanism} 配置退避 {backoff.fmt()} 受层内共享预算 {deadline.fmt()} 截断")
+            observed = observed.min(deadline)
+            observed_wall = observed_wall.min(deadline)
+            backoff = backoff.min(deadline)
+            if count.hi > 1:
+                low = attempts.lo / count.lo if 0 < count.lo < INF and attempts.lo != INF else 1.0
+                attempts = Interval(max(1.0, low), attempts.hi, attempts.prov)
+            notes.append(f"{policy.mechanism} 共享层内预算 {deadline.fmt()}，N 为潜在次数上界")
+    if edge.timeout.total_deadline is not None:
+        deadline = edge.timeout.total_deadline.interval
+        if backoff.hi > deadline.hi or backoff.lo > deadline.lo:
+            notes.append(f"配置退避 {backoff.fmt()} 受共享预算 {deadline.fmt()} 截断")
+        observed = observed.min(deadline)
+        observed_wall = observed_wall.min(deadline)
+        backoff = backoff.min(deadline)
+        if attempts.hi > 1:
+            attempts = Interval(1.0, attempts.hi, attempts.prov)
+        notes.append(f"所有重试及退避共享 {deadline.fmt()}，N 为潜在次数上界")
+    return observed, observed_wall, attempts, backoff, first_backoff, sources, notes
+
+
+def _envelope(values: list[Interval]) -> Interval:
+    return Interval(min(value.lo for value in values), max(value.hi for value in values),
+                    tuple(dict.fromkeys(proof for value in values for proof in value.prov)))
+
+
 def compute_node_resources(node: Node, graph: Graph) -> tuple[Interval, list[str], list[SourceKind]]:
     """计算服务节点本地耗时 + 资源串行耗时。"""
     w = node.local_ms
@@ -191,64 +278,43 @@ def compute_chain(chain: Chain, graph: Graph) -> ChainMetrics:
             c_iv = conn_cap if conn_cap is not None else Interval.ZERO
             attempt_wall = cap.min(c_iv + resp_cap.min(callee_w))
 
-        # 按内→外套用同一边上的所有生效重试机制
-        rps = active_retries(edge, chain.method_class)
-        obs = attempt_aligned
-        obs_wall = attempt_wall
-        total_attempts = Interval.ONE
-        total_backoff = Interval.ZERO
-        min_first_backoff = Interval.ZERO
-
-        if rps:
-            for i, rp in enumerate(rps):
-                leaf_sources.append(rp.source)
-                n_iv = rp.attempts
-                b_iv = _backoff_sum(rp, n_iv)
-                if i == 0 and rp.backoff_ms:
-                    min_first_backoff = rp.backoff_ms[0]
-                # 外层等待总退避 = 外层自身退避 + 外层每次尝试触发的内层退避
-                total_backoff = n_iv.mul(total_backoff) + b_iv
-                obs = n_iv.mul(obs) + b_iv
-                obs_wall = n_iv.mul(obs_wall) + b_iv
-                total_attempts = total_attempts.mul(n_iv)
-                if rp.shared_deadline is not None:
-                    leaf_sources.append(rp.shared_deadline.source)
-                    dl = rp.shared_deadline.interval
-                    if total_backoff.hi > dl.hi or total_backoff.lo > dl.lo:
-                        cap_notes.append(f"{rp.mechanism} 配置退避 {total_backoff.fmt()} 受层内共享预算 {dl.fmt()} 截断")
-                    obs = obs.min(dl)
-                    obs_wall = obs_wall.min(dl)
-                    total_backoff = total_backoff.min(dl)
-                    if n_iv.hi > 1:
-                        lo_att = (total_attempts.lo / n_iv.lo) if (n_iv.lo > 0 and n_iv.lo != INF and total_attempts.lo != INF) else 1.0
-                        total_attempts = Interval(max(1.0, lo_att), total_attempts.hi, total_attempts.prov)
-                    cap_notes.append(f"{rp.mechanism} 共享层内预算 {dl.fmt()}，N 为潜在次数上界")
-
-        if edge.timeout.total_deadline is not None:
-            deadline = edge.timeout.total_deadline.interval
-            if total_backoff.hi > deadline.hi or total_backoff.lo > deadline.lo:
-                cap_notes.append(f"配置退避 {total_backoff.fmt()} 受共享预算 {deadline.fmt()} 截断")
-            obs = obs.min(deadline)
-            obs_wall = obs_wall.min(deadline)
-            total_backoff = total_backoff.min(deadline)
-            if total_attempts.hi > 1:
-                # 最大配置次数可能在共享预算耗尽前无法全部执行。
-                total_attempts = Interval(1.0, total_attempts.hi, total_attempts.prov)
-            cap_notes.append(f"所有重试及退避共享 {deadline.fmt()}，N 为潜在次数上界")
-
+        # 独立接口分别展开，再取区间包络；耗时最多的接口未必重试次数最多。
+        edge_mc = chain_edge_method_class(chain, graph, idx)
+        retry_edge = edge
+        if idx > 0 and caller.kind == "GW":
+            previous = graph.edges[chain.edges[idx - 1]]
+            if previous.kind in ("FE_GW", "FE_SVC") and previous.endpoints and all(ep.method for ep in previous.endpoints):
+                forwarded = {ep.method.upper() for ep in previous.endpoints if ep.method}
+                retry_edge = replace(edge, endpoints=[
+                    replace(ep, method=method)
+                    for ep in edge.endpoints or [Endpoint(None, "")]
+                    for method in sorted(forwarded)
+                    if ep.method is None or ep.method.upper() == method
+                ])
+        variants = [_retry_work(edge, policies, attempt_aligned, attempt_wall)
+                    for policies in retry_variants(retry_edge, edge_mc)]
+        obs = _envelope([variant[0] for variant in variants])
+        obs_wall = _envelope([variant[1] for variant in variants])
+        total_attempts = _envelope([variant[2] for variant in variants])
+        total_backoff = _envelope([variant[3] for variant in variants])
+        for variant in variants:
+            leaf_sources.extend(variant[5])
+            cap_notes.extend(variant[6])
+        if len(variants) > 1:
+            cap_notes.append("不同 Endpoint 的重试为候选变体，按等待区间取包络")
         zombie = callee_w.zombie_over(resp_cap)
-        if total_attempts.hi <= 1:
-            conc = Interval.ONE
-        else:
-            denom = resp_cap + min_first_backoff
-            conc = callee_w.ceil_div(denom).min(total_attempts).max(Interval.ONE)
+        conc = _envelope([
+            Interval.ONE if variant[2].hi <= 1 else
+            callee_w.ceil_div(resp_cap + variant[4]).min(variant[2]).max(Interval.ONE)
+            for variant in variants
+        ])
 
         amp = amp.mul(total_attempts)
         max_zombie = max_zombie.max(zombie)
 
         wall_part = f", Obs(墙钟上界)={obs_wall.fmt()}" if obs_wall != obs else ""
         trace.append(
-            f"边 {caller.name}->{callee.name} [{chain.method_class}]: "
+            f"边 {caller.name}->{callee.name} [{edge_mc or '下游接口方法'}]: "
             f"resp_cap={resp_cap.fmt()}, cap_wall={cap.fmt()} ({'; '.join(cap_notes)}), "
             f"N={total_attempts.fmt('')}, B={total_backoff.fmt()}, "
             f"Obs(对齐)={obs.fmt()}{wall_part}, Z={zombie.fmt()}"

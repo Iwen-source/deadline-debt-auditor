@@ -134,7 +134,7 @@ class RequestBinder:
             if len(gw_hits) > 1:
                 status = "AMBIGUOUS"
         origin = (
-            f"{parsed.scheme}://{parsed.netloc}"
+            f"{parsed.scheme}://{parsed.netloc.rsplit('@', 1)[-1]}"
             if parsed and parsed.hostname
             else "unknown:" + ev.file
         )
